@@ -48,9 +48,9 @@ py -3.10 -X utf8 -m unittest test_hand_view test_official_lifecycle -v
 
 离线测试使用模拟连接，不能替代实际手部运动和视觉跟随验收。变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 
-## 后续安卓端
+## 安卓端
 
-视觉示教计划支持在设备可用的前置、后置摄像头之间切换，选择器只显示手机实际提供的方向。
+安卓工作台支持手机直连、手势编辑及前后摄像头选择。[使用说明](../revo2_android/README.md)
 
 ## 模型来源
 

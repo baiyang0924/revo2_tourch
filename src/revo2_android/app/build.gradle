@@ -1,0 +1,99 @@
+import java.security.MessageDigest
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.revo2.handstudio'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.revo2.handstudio'
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName '1.0.0'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+    androidResources {
+        noCompress += 'task'
+    }
+    testOptions {
+        unitTests.includeAndroidResources = true
+    }
+    signingConfigs {
+        if (System.getenv('REVO_SIGN_STORE')) {
+            release {
+                storeFile file(System.getenv('REVO_SIGN_STORE'))
+                storePassword System.getenv('REVO_SIGN_PASSWORD')
+                keyAlias 'revo-handstudio'
+                keyPassword System.getenv('REVO_SIGN_PASSWORD')
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (signingConfigs.findByName('release')) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+}
+
+// Package only the shared wire adapter and the pinned model. Robot settings and
+// user gestures never become Android assets.
+def bridge = rootProject.file('../revo2_robot_workbench/robot_bridge.py')
+def modelDigest = 'fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1'
+def modelOverride = providers.gradleProperty('handModel')
+def packagedAssets = layout.buildDirectory.dir('generated/revoAssets')
+def prepareAssets = tasks.register('prepareRevoAssets') {
+    inputs.file bridge
+    inputs.property 'handModelSha256', modelDigest
+    if (modelOverride.isPresent()) inputs.file rootProject.file(modelOverride.get())
+    outputs.dir packagedAssets
+    doLast {
+        File destination = packagedAssets.get().asFile
+        destination.mkdirs()
+        File model = new File(destination, 'hand_landmarker.task')
+        File temp = File.createTempFile('landmarks-', '.task', destination)
+        try {
+            if (modelOverride.isPresent()) {
+                Files.copy(rootProject.file(modelOverride.get()).toPath(), temp.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } else {
+                def url = new URL('https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task')
+                def connection = url.openConnection()
+                connection.connectTimeout = 20000
+                connection.readTimeout = 120000
+                connection.inputStream.withCloseable { stream ->
+                    Files.copy(stream, temp.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
+            }
+            def hash = MessageDigest.getInstance('SHA-256').digest(temp.bytes).encodeHex().toString()
+            if (hash != modelDigest) throw new GradleException('Hand landmark model checksum does not match.')
+            Files.move(temp.toPath(), model.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(temp.toPath())
+        }
+        Files.copy(bridge.toPath(), new File(destination, 'robot_bridge.py').toPath(), StandardCopyOption.REPLACE_EXISTING)
+    }
+}
+android.sourceSets.main.assets.srcDir(packagedAssets)
+tasks.named('preBuild').configure { dependsOn prepareAssets }
+
+dependencies {
+    implementation 'com.github.mwiede:jsch:0.2.26'
+    implementation 'org.bouncycastle:bcprov-jdk15to18:1.82'
+    implementation 'com.google.mediapipe:tasks-vision:0.10.35'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
+    testImplementation 'org.robolectric:robolectric:4.14.1'
+    testImplementation 'org.mockito:mockito-core:5.14.2'
+}

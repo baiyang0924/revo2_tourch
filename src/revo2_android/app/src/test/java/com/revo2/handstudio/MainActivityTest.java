@@ -1,0 +1,139 @@
+package com.revo2.handstudio;
+
+import android.app.AlertDialog;
+import android.os.Bundle;
+import android.os.Looper;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.EditText;
+import android.widget.SeekBar;
+import android.widget.TextView;
+
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.Robolectric;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.Shadows;
+import org.robolectric.android.controller.ActivityController;
+import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowAlertDialog;
+
+import static org.junit.Assert.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
+
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 34, qualifiers = "zh-rCN-w360dp-h760dp")
+public class MainActivityTest {
+    private ActivityController<MainActivity> controller;
+    private MainActivity app;
+    private HandConnection connection;
+    private View root;
+
+    @Before public void start() {
+        controller = Robolectric.buildActivity(MainActivity.class).setup();
+        app = controller.get();
+        root = app.getWindow().getDecorView();
+        connection = mock(HandConnection.class);
+        when(connection.state()).thenReturn(HandConnection.State.OFFLINE);
+        app.connection = connection;
+    }
+
+    @After public void close() {
+        controller.pause().stop().destroy();
+    }
+
+    private View find(View view, String label) {
+        if (label.contentEquals(String.valueOf(view.getContentDescription()))) return view;
+        if (view instanceof TextView && label.contentEquals(((TextView) view).getText())) return view;
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View child = find(group.getChildAt(i), label);
+                if (child != null) return child;
+            }
+        }
+        return null;
+    }
+
+    private View require(View container, String label) {
+        View match = find(container, label);
+        assertNotNull(label, match);
+        return match;
+    }
+
+    private void setAxis(SeekBar slider, int value) {
+        Bundle args = new Bundle();
+        args.putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, value);
+        assertTrue(slider.performAccessibilityAction(
+                AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.getId(), args));
+    }
+
+    @Test public void offlineHomeCanReachConnectionFormWithoutArming() {
+        View connect = require(root, "连接机器人");
+        assertTrue(connect.getMinimumHeight() >= app.style.dp(48));
+        assertTrue(require(root, "实时控制").isSelected());
+        assertEquals(View.GONE, require(root, "应用到灵巧手").getVisibility());
+        assertTrue(connect.performClick());
+        require(root, "设备连接");
+        require(root, "连接并读取");
+        require(root, "选择 SSH 私钥（可选）");
+        verify(connection, never()).arm();
+    }
+
+    @Test public void liveAndPreviewRouteUserChangesToDifferentCommands() {
+        when(connection.state()).thenReturn(HandConnection.State.ARMED);
+        app.onState(HandConnection.State.ARMED, "测试设备", new double[]{1, 2, 3, 4, 5, 6});
+        require(root,"已启用 · 关闭电机");
+        SeekBar axis = (SeekBar) require(root, "食指目标百分比");
+        setAxis(axis, 31);
+        verify(connection).setAxis(2,31);
+        require(root, "手势预览").performClick();
+        assertTrue(require(root, "手势预览").isSelected());
+        setAxis(axis, 36);
+        verify(connection, never()).setAxis(2,36);
+        verify(connection, never()).setPose(any(double[].class));
+        require(root, "应用到灵巧手").performClick();
+        verify(connection).setPose(new double[]{1,2,36,4,5,6});
+        require(root, "已启用 · 关闭电机").performClick();
+        verify(connection).disarm();
+    }
+
+    @Test public void editsAndPersistsOfflineGestureAndCanPreviewIt() throws Exception {
+        require(root, "手势").performClick();
+        require(root, "＋ 新建手势").performClick();
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
+        assertNotNull(dialog);
+        View editor = dialog.getWindow().getDecorView();
+        ((EditText)require(editor, "手势名称")).setText("张开测试");
+        setAxis((SeekBar)require(editor, "食指目标百分比"), 62);
+        require(editor, "添加当前姿态").performClick();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        GestureBook reopened = new GestureBook(app);
+        assertEquals(1,reopened.custom.size());
+        GestureBook.Gesture saved = reopened.custom.get(0);
+        assertEquals("张开测试",saved.name);
+        assertEquals(62, saved.frames.get(saved.frames.size()-1).pose[2], 0.0);
+        View row = require(root, saved.name);
+        while (!row.isClickable()) row = (View) row.getParent();
+        assertTrue(row.performClick());
+        require(root,"预览完整手势").performClick();
+        verify(connection,never()).setPose(any(double[].class));
+        assertFalse(require(root,"启用电机后可执行").isEnabled());
+    }
+
+    @Test public void leavingForegroundDisconnectsAnArmedSession() {
+        when(connection.state()).thenReturn(HandConnection.State.ARMED);
+        app.onState(HandConnection.State.ARMED, "测试设备", new double[6]);
+        controller.pause().stop();
+        verify(connection).disconnect();
+        when(connection.state()).thenReturn(HandConnection.State.OFFLINE);
+        controller.restart().start().resume();
+        verify(connection,never()).arm();
+    }
+}

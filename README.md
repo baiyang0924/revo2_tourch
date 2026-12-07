@@ -12,6 +12,8 @@
 
 Revo2 机器人工作台通过 SSH／ROS 连接机器人，支持实时滑条控制、手势库模型预览、预览后应用、动作编辑和视觉示教。USB/485 直连使用项目中的独立 GUI。[工作台使用说明](src/revo2_robot_workbench/README.md)
 
+Android 版支持手机直连、六轴实时控制、手势预览与编辑，以及前后摄像头视觉示教。[安卓版使用说明](src/revo2_android/README.md)
+
 ---
 
 ## 一、成果速览

@@ -1,0 +1,144 @@
+package com.revo2.handstudio;
+
+import java.util.Arrays;
+import java.util.List;
+
+/** Palm-local joint angles in desktop command order: lateral thumb, flexion, four fingers. */
+final class VisionMapper {
+    private static final int[] BASES = {5, 9, 13, 17};
+    private static final double[] DEFAULT_OPEN = {35, 5, 5, 5, 5, 5};
+    private static final double[] DEFAULT_SPAN = {70, 75, 85, 85, 85, 85};
+    final double[][] anchors = new double[3][];
+    private float[] filtered;
+    private long previousMs;
+
+    static final class Reading {
+        final double[] angles;
+        final boolean canCalibrate;
+        Reading(double[] angles, boolean canCalibrate) {
+            this.angles = angles;
+            this.canCalibrate = canCalibrate;
+        }
+    }
+
+    private static double[] difference(double[] a, double[] b) {
+        return new double[]{a[0] - b[0], a[1] - b[1], a[2] - b[2]};
+    }
+
+    private static double dot(double[] a, double[] b) {
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    }
+
+    private static double[] unit(double[] v) {
+        double length = Math.sqrt(dot(v, v));
+        if (!(length > 1e-7)) throw new IllegalArgumentException("关键点重叠");
+        return new double[]{v[0] / length, v[1] / length, v[2] / length};
+    }
+
+    private static double angle(double[] a, double[] b) {
+        return Math.toDegrees(Math.acos(Math.max(-1, Math.min(1, dot(unit(a), unit(b))))));
+    }
+
+    static Reading measure(double[][] p, double previousOpposition) {
+        if (p.length != 21) throw new IllegalArgumentException("需要完整右手");
+        for (double[] point : p) {
+            if (point.length != 3) throw new IllegalArgumentException("关键点无效");
+            for (double v : point) if (!Double.isFinite(v)) throw new IllegalArgumentException("关键点无效");
+        }
+        double[] radial = difference(p[5], p[17]);
+        double width = Math.sqrt(dot(radial, radial));
+        if (width < .015 || width > .20) throw new IllegalArgumentException("手掌未完整入镜");
+        for (int i = 1; i < 21; i++) {
+            boolean base = i % 4 == 1;
+            double[] bone = difference(p[i], p[base ? 0 : i - 1]);
+            double length = Math.sqrt(dot(bone, bone));
+            if (length <= width * .025 || length >= width * (base ? 4.5 : 2.5))
+                throw new IllegalArgumentException("关键点不稳定");
+        }
+        double[] forward = new double[3];
+        for (int i : BASES) for (int j = 0; j < 3; j++) forward[j] += (p[i][j] - p[0][j]) / 4;
+        forward = unit(forward);
+        double projected = dot(radial, forward);
+        for (int j = 0; j < 3; j++) radial[j] -= projected * forward[j];
+        radial = unit(radial);
+        double[] normal = unit(new double[]{radial[1]*forward[2]-radial[2]*forward[1],
+                radial[2]*forward[0]-radial[0]*forward[2], radial[0]*forward[1]-radial[1]*forward[0]});
+        double[] base = unit(difference(p[2], p[1]));
+        double f = dot(base, forward), r = dot(base, radial);
+        boolean clearThumb = Math.hypot(f, r) >= .20;
+        if (!clearThumb && !Double.isFinite(previousOpposition))
+            throw new IllegalArgumentException("拇指基部被遮挡");
+        double[] out = new double[6];
+        out[0] = clearThumb ? Math.toDegrees(Math.atan2(f, r)) : previousOpposition;
+        double[] middle = difference(p[3],p[2]);
+        out[1] = .55 * angle(base, middle) + .45 * angle(middle, difference(p[4],p[3]));
+        for (int k = 0; k < 4; k++) {
+            int i = BASES[k];
+            double[] a = unit(difference(p[i+1], p[i]));
+            double[] b = difference(p[i+2], p[i+1]);
+            double mcp = Math.toDegrees(Math.atan2(Math.abs(dot(a, normal)), dot(a, forward)));
+            out[k+2] = .35 * mcp + .45 * angle(a,b) + .20 * angle(b,difference(p[i+3],p[i+2]));
+        }
+        return new Reading(out, clearThumb);
+    }
+
+    private static double angleDelta(double a, double b) {
+        return ((a - b + 540) % 360) - 180;
+    }
+
+    boolean calibrated() {
+        return anchors[0] != null && anchors[1] != null && anchors[2] != null;
+    }
+
+    static double[] median(List<double[]> samples) {
+        if (samples.isEmpty()) throw new IllegalArgumentException("请将右手稳定放在画面中");
+        double[] values = new double[samples.size()], result = new double[6];
+        double origin = samples.get(0)[0];
+        for (int axis = 0; axis < 6; axis++) {
+            for (int k = 0; k < values.length; k++) {
+                double value = samples.get(k)[axis];
+                values[k] = axis == 0 ? angleDelta(value, origin) : value;
+            }
+            Arrays.sort(values);
+            result[axis] = (values[(values.length - 1)/2] + values[values.length/2]) / 2;
+        }
+        result[0] = angleDelta(origin + result[0], 0);
+        return result;
+    }
+
+    void calibrate(int step, double[] sample) {
+        if (step < 0 || step > 2 || sample.length != 6) throw new IllegalArgumentException("校准数据无效");
+        for (double v : sample) if (!Double.isFinite(v)) throw new IllegalArgumentException("校准数据无效");
+        if (step > 0 && anchors[0] == null) throw new IllegalArgumentException("请先校准张开手掌");
+        if (step == 1) for (int i = 1; i < 6; i++)
+            if (sample[i] - anchors[0][i] < 12) throw new IllegalArgumentException("请弯曲拇指和其余四指后再采样");
+        if (step == 2 && Math.abs(angleDelta(sample[0], anchors[0][0])) < 12)
+            throw new IllegalArgumentException("请伸直拇指，向掌心横收后再采样");
+        if (step == 0) Arrays.fill(anchors, null);
+        anchors[step] = sample.clone();
+        reset();
+    }
+
+    void reset() { filtered = null; }
+
+    float[] map(double[] raw, long ms) {
+        double[] low = anchors[0] != null ? anchors[0] : DEFAULT_OPEN;
+        float[] pose = new float[6];
+        double dt = Math.max(.001, Math.min(.10, (ms - previousMs) / 1000.));
+        for (int i = 0; i < 6; i++) {
+            double span = DEFAULT_SPAN[i];
+            if (i == 0 && anchors[2] != null) span = angleDelta(anchors[2][0], low[0]);
+            if (i > 0 && anchors[1] != null) span = anchors[1][i] - low[i];
+            double delta = i == 0 ? angleDelta(raw[i], low[i]) : raw[i] - low[i];
+            double target = Math.max(0, Math.min(100, 100 * delta / span));
+            if (filtered == null) pose[i] = (float) target;
+            else {
+                double step = (target - filtered[i]) * (1 - Math.exp(-dt / .065));
+                pose[i] = filtered[i] + (float) Math.max(-220 * dt, Math.min(220 * dt, step));
+            }
+        }
+        filtered = pose.clone();
+        previousMs = ms;
+        return pose;
+    }
+}

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="HandStudioTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#9CE7D6</item>
+        <item name="android:windowBackground">#101A20</item>
+        <item name="android:statusBarColor">#101A20</item>
+        <item name="android:navigationBarColor">#1B2A31</item>
+    </style>
+</resources>
