@@ -128,6 +128,25 @@ class SessionTests(unittest.TestCase):
         self.assertAlmostEqual(reports[-1]['hz'],50,delta=.1)
         self.assertLess(reports[-1]['max_gap_ms'],21.01)
 
+    def test_endpoint_retry_after_feedback_keeps_the_hand_idle(self):
+        session, hand, events = self.create_session()
+        pose = {"command": "set_pose", "version": 8, "pose": [0] * 6}
+        session.handle(pose)
+        self.advance(session)
+        self.assertTrue(events[-1]["reached"])
+        hand.positions = [4] * 6  # Actual feedback can differ from the final setpoint.
+        session.handle({"command": "read_positions"})
+        self.advance(session)
+        count = len(hand.writes)
+        self.now += bridge.SOURCE_TIMEOUT + .1
+        session.handle(pose, received_at=0)
+        self.advance(session, 25)
+        self.assertTrue(events[-1]["reached"])
+        self.assertIsNone(session.target)
+        self.assertEqual(len(hand.writes), count)
+        self.assertEqual(hand.positions, [4] * 6)
+        self.assertFalse(any(e["type"] == "motion_stopped" for e in events))
+
     def test_delayed_tick_never_catches_up_in_a_burst_or_large_step(self):
         session, hand, _ = self.create_session()
         session.handle({"command": "set_pose", "pose": [100] * 6})
@@ -158,6 +177,17 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(len(hand.writes), count)
         self.assertEqual(hand.positions, held)
         session.handle({"command": "set_pose", "pose": [100] * 6, "version": 11})
+        self.advance(session)
+        self.assertEqual(len(hand.writes), count)  # in-flight newer frame of the same expired action
+        session.handle({"command": "stop", "id": 15, "recovery_id": 12})
+        session.handle({"command": "read_positions", "id": 16})  # must not replace recovery read
+        self.advance(session)
+        self.assertEqual(events[-1]["positions"], held)
+        self.assertEqual(events[-1]["recovery_id"], 12)
+        session.handle({"command": "set_pose", "pose": [100] * 6, "version": 11})
+        self.advance(session)
+        self.assertEqual(len(hand.writes), count)
+        session.handle({"command": "set_pose", "pose": [100] * 6, "version": 13})
         self.advance(session)
         self.assertGreater(len(hand.writes), count)
 
@@ -204,6 +234,7 @@ class SessionTests(unittest.TestCase):
         session.tick()
         self.assertEqual(hand.writes, [])
         self.assertEqual(events[-1]["rejected"], "stale_target")
+        session.handle({"command": "stop"})
         session.handle({"command": "set_pose", "pose": [25] * 6, "version": 6})
         session.handle({"command": "set_pose", "pose": [100] * 6, "version": 5})
         self.assertEqual(session.target, [25] * 6)
@@ -318,6 +349,8 @@ class InputPipe:
             raise BrokenPipeError("simulated blocked SSH pipe")
         if self.process.done.is_set():
             raise BrokenPipeError()
+        if self.process.drop_poses and message["command"] == "set_pose":
+            return
         self.process.inbox.put((time.monotonic(), message))
 
     def flush(self):
@@ -337,6 +370,7 @@ class FakeProcess:
         self.hand = FakeHand()
         self.returncode = None
         self.block_write = False
+        self.drop_poses = False
         self.write_blocked = threading.Event()
         self.stdin = InputPipe(self)
         threading.Thread(target=self.server, daemon=True).start()
@@ -468,6 +502,73 @@ class TransportTests(unittest.TestCase):
         self.assertGreater(held[0], 0)
         self.assertLess(held[0], 100)
 
+    def test_expired_source_waits_for_gui_and_readback_before_fresh_motion(self):
+        self.client.connect()
+        wait_event(self.events, "ready")
+        hand = self.processes[-1].hand
+        self.client.set_pose([100] * 6)
+        pause = wait_event(self.events, "motion_stopped")
+        recovery_id = pause["recovery_id"]
+        self.assertEqual(self.client.recovery_id, recovery_id)
+        self.client.stop()  # Manual disarm must preserve the outstanding read.
+        self.client.read_positions()
+        self.client.set_pose([90] * 6)
+        feedback = wait_event(self.events, "positions")
+        held = feedback["positions"]
+        self.assertEqual(feedback["recovery_id"], recovery_id)
+        self.assertEqual(hand.positions, held)
+        self.assertTrue(self.client.connected)
+        self.assertFalse(self.client.finish_recovery(recovery_id - 1))
+        self.client.set_pose([85] * 6)  # GUI has not consumed the matching feedback yet.
+        self.assertIsNone(self.client._pose)
+        self.assertTrue(self.client.finish_recovery(recovery_id))
+        self.assertFalse(self.client.finish_recovery(recovery_id))
+        self.assertIsNone(self.client.recovery_id)
+        time.sleep(.08)
+        self.assertEqual(hand.positions, held)
+        writes = len(hand.writes)
+        new_pose = held.copy()
+        new_pose[2] += 3
+        self.client.set_pose(new_pose)
+        deadline = time.monotonic() + 1
+        while hand.positions != new_pose and time.monotonic() < deadline:
+            self.client.touch()
+            time.sleep(.01)
+        self.assertEqual(hand.positions, new_pose)
+        self.assertTrue(all(p[:2] == held[:2] and p[3:] == held[3:] for p in hand.writes[writes:]))
+
+    def test_bridge_timeout_drops_newer_buffered_versions_and_repeated_notifications(self):
+        self.client.connect()
+        wait_event(self.events, "ready")
+        process = self.processes[-1]
+        self.client.set_pose([100] * 6)
+        wait_event(self.events, "ack")
+        process.drop_poses = True
+        deadline = time.monotonic() + 1.5
+        while self.client.recovery_id is None and time.monotonic() < deadline:
+            self.client.set_pose([95] * 6)
+            time.sleep(.015)
+        pause = wait_event(self.events, "motion_stopped")
+        self.assertEqual(pause["reason"], "source_timeout")
+        self.assertGreater(pause["recovery_id"], pause["version"] + 1)
+        feedback = wait_event(self.events, "positions")
+        self.assertEqual(feedback["recovery_id"], pause["recovery_id"])
+        self.assertEqual(pause["applied"], feedback["positions"])
+        process.drop_poses = False
+        self.assertTrue(self.client.finish_recovery(feedback["recovery_id"]))
+        process.stdout.lines.put(json.dumps({"type": "motion_stopped", "reason": "source_timeout",
+                                             "version": pause["version"]}) + "\n")
+        new_pose = feedback["positions"].copy()
+        new_pose[0] += 2
+        self.client.set_pose(new_pose)
+        deadline = time.monotonic() + 1
+        while process.hand.positions != new_pose and time.monotonic() < deadline:
+            self.client.touch()
+            time.sleep(.01)
+        self.assertEqual(process.hand.positions, new_pose)
+        self.assertIsNone(self.client.recovery_id)
+        self.assertTrue(self.client.connected)
+
     def test_high_resolution_endpoint_ack_and_robot_clock_cadence(self):
         self.client.connect()
         ready = wait_event(self.events, "ready")
@@ -505,6 +606,23 @@ class TransportTests(unittest.TestCase):
         self.assertFalse(self.client._halt.is_set())
         self.assertTrue(old_halt.is_set())
         self.assertTrue(self.events.empty())
+
+    def test_old_recovery_cannot_release_a_reconnected_hand(self):
+        self.client.connect()
+        wait_event(self.events, "ready")
+        self.client.set_pose([100] * 6)
+        old_id = wait_event(self.events, "motion_stopped")["recovery_id"]
+        self.client.close()
+        self.assertIsNone(self.client.recovery_id)
+        self.client.connect()
+        wait_event(self.events, "ready")
+        self.client.set_pose([100] * 6)
+        new_id = wait_event(self.events, "motion_stopped")["recovery_id"]
+        new_feedback = wait_event(self.events, "positions")
+        self.assertEqual(new_feedback["recovery_id"], new_id)
+        self.assertGreater(new_id, old_id)
+        self.assertFalse(self.client.finish_recovery(old_id))
+        self.assertTrue(self.client.finish_recovery(new_id))
 
     def test_gui_calls_do_not_wait_for_blocked_pipe(self):
         self.client.connect()

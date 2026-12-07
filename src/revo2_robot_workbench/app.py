@@ -27,6 +27,15 @@ MUTED = '#526a7d'
 ACCENT = '#1767a8'
 BLUE = '#1767a8'
 AXES = ['拇指 · 横向内收', '拇指 · 关节弯曲', '食指', '中指', '无名指', '小指']
+POWER_ICON = """#define power_width 20
+#define power_height 20
+static unsigned char power_bits[] = {
+    0x00,0x00,0x00, 0x00,0x06,0x00, 0x40,0x26,0x00, 0x60,0x66,0x00,
+    0x70,0xe6,0x00, 0x38,0xc6,0x01, 0x1c,0x86,0x03, 0x1c,0x86,0x03,
+    0x0c,0x06,0x03, 0x0c,0x06,0x03, 0x0c,0x06,0x03, 0x0c,0x00,0x03,
+    0x1c,0x80,0x03, 0x1c,0x80,0x03, 0x38,0xc0,0x01, 0xf0,0xf0,0x00,
+    0xe0,0x7f,0x00, 0xc0,0x3f,0x00, 0x00,0x00,0x00, 0x00,0x00,0x00 };
+"""
 
 
 def label(parent, text='', size=10, color=FG, bold=False, **kw):
@@ -218,9 +227,7 @@ class App:
         ttk.Entry(strip,textvariable=self.host,width=17).pack(side='left',pady=12)
         self.connect_btn=button(strip,'连接 / 只读检查',self.connect);self.connect_btn.pack(side='left',padx=8)
         button(strip,'断开',self.disconnect).pack(side='left',padx=(0,10))
-        self.armed=tk.BooleanVar(value=False)
-        self.arm_check=ttk.Checkbutton(strip,text='启用实机电机',variable=self.armed,command=self.toggle_arm)
-        self.arm_check.pack(side='left',padx=12)
+        self._build_arm_button(strip).pack(side='left',padx=10)
         button(strip,'复位张开',self.reset).pack(side='right',padx=(8,14))
         button(strip,'■  停止 / 保持',self.stop,'stop').pack(side='right',padx=4)
 
@@ -365,7 +372,7 @@ class App:
         button(row,'读取实际位置',self.read_positions).pack(side='left',padx=12)
         button(row,'打开数据目录',lambda:os.startfile(str(DATA))).pack(side='left')
         instructions=('1. 笔记本连接机器人所在网络，填入 IP，点击“连接并读取”。\n'
-                      '2. 启用实机输出后，默认拖动滑条即控制对应手指。选择“手势预览”可先调整模型，再点“应用手势”。\n'
+                      '2. 启用电机后，默认拖动滑条即控制对应手指。选择“手势预览”可先调整模型，再点“应用手势”。\n'
                       '3. 视觉手套：开启摄像头，完成三步校准，再开始模仿。\n'
                       '4. 录制结束自动加入手势库；可进入编辑页调整关键帧。\n\n'
                       '连接路径：Windows → SSH → 机器人自身的 CANFD 驱动 → 右手。\n'
@@ -455,10 +462,14 @@ class App:
 
     def refresh_manual_controls(self):
         live = self.live.get()
+        if self.gate.recovery_id is not None:
+            self.manual_hint.configure(text='正在对齐位置，稍后可继续控制' if live else '可继续预览，位置对齐后可应用')
+            self.apply_button.configure(state='disabled')
+            return
         if live:
-            hint = '拖动滑条即发送实机目标' if self.gate.armed else '启用实机输出后，拖动即可控制'
+            hint = '拖动滑条即发送实机目标' if self.gate.armed else '启用电机后，拖动即可控制'
         else:
-            hint = '拖动只预览，点“应用手势”发送' if self.gate.armed else '拖动可预览，启用实机输出后可应用'
+            hint = '拖动只预览，点“应用手势”发送' if self.gate.armed else '拖动可预览，启用电机后可应用'
         self.manual_hint.configure(text=hint)
         self.apply_button.configure(state='normal' if self.gate.armed and not live else 'disabled')
 
@@ -468,6 +479,9 @@ class App:
 
     def on_slider(self,index,value):
         if self._updating_sliders:
+            return
+        if self.live.get() and self.gate.recovery_id is not None:
+            self.set_sliders(self.gate.current)
             return
         value = float(value)
         self.slider_labels[index].configure(text=f'{value:.0f}%')
@@ -499,6 +513,9 @@ class App:
         self.log(self.manual_hint.cget('text'))
 
     def can_command(self):
+        if self.gate.recovery_id is not None:
+            self.log('正在读取保持位置，请在对齐后操作。')
+            return False
         if not self.gate.simulation and not self.gate.armed:
             self.log('已连接但尚未启用电机；可编辑滑块，启用后再应用姿态。')
             return False
@@ -632,8 +649,52 @@ class App:
         if self.edit_id:
             self.library.delete(self.edit_id);self.new_editor();self.refresh_library();self.log('已删除所编辑的自定义动作。')
 
+    def _build_arm_button(self, parent):
+        self.armed = tk.BooleanVar(value=False)
+        power_icon = tk.BitmapImage(master=parent, data=POWER_ICON)
+        self.arm_check = tk.Checkbutton(
+            parent, variable=self.armed, command=self.toggle_arm, indicatoron=False,
+            image=power_icon, compound='left', width=144, height=32, padx=7, pady=5,
+            bd=1, relief='flat', offrelief='flat',
+            font=('Microsoft YaHei UI', 10, 'bold'), takefocus=True,
+            highlightthickness=2, highlightcolor=BLUE, highlightbackground=PANEL,
+        )
+        self.arm_check.power_icon = power_icon
+
+        def activate(event):
+            event.widget.invoke()
+            return 'break'
+
+        self.arm_check.bind('<Return>', activate)
+        self.arm_check.bind('<KP_Enter>', activate)
+        self.refresh_arm_button()
+        return self.arm_check
+
+    def refresh_arm_button(self):
+        aligning = self.gate.recovery_id is not None
+        self.armed.set(self.gate.armed)
+        if not self.gate.connected:
+            text, bg, fg = '电机离线', EDGE, MUTED
+        elif aligning:
+            text = '对齐中 · 关闭电机' if self.gate.armed else '位置对齐中…'
+            bg, fg = '#ffedc2', '#644009'
+        elif self.arm_pending:
+            text, bg, fg = '读取位置中…', '#ffedc2', '#644009'
+        elif self.gate.armed:
+            text, bg, fg = '已启用 · 关闭电机', '#15634e', '#ffffff'
+        else:
+            text, bg, fg = '启用电机', ACCENT, '#ffffff'
+        enabled = self.gate.connected and not self.arm_pending and (not aligning or self.gate.armed)
+        self.arm_check.power_icon.configure(foreground=fg)
+        self.arm_check.configure(
+            text=text, state='normal' if enabled else 'disabled',
+            bg=bg, fg=fg, selectcolor=bg, disabledforeground=fg,
+            activebackground=bg, activeforeground=fg, cursor='hand2' if enabled else 'arrow',
+        )
+
     def connect(self):
-        self.disconnect(silent=True);self.gate.simulation=False;self.arm_check.configure(state='disabled')
+        self.disconnect(silent=True);self.gate.simulation=False
+        self.arm_check.configure(text='正在连接…')
         self.mode_text.configure(text='●  正在连接',fg=BLUE);self.connect_btn.configure(state='disabled')
         try:
             self._save_settings();self.transport.connect(self.host.get().strip(),self.user.get().strip())
@@ -644,23 +705,37 @@ class App:
     def disconnect(self,silent=False):
         self.clear_source();self.gate.disconnect();self.gate.simulation=True
         self.armed.set(False);self.arm_pending=False;self.transport.close()
-        self.mode_text.configure(text='●  离线预览',fg=ACCENT);self.connect_btn.configure(state='normal');self.arm_check.configure(state='normal')
+        self.mode_text.configure(text='●  离线预览',fg=ACCENT);self.connect_btn.configure(state='normal')
+        self.refresh_arm_button()
         self.actual_text.configure(text='实际位置：未连接\n单位：%，并非力或扭矩')
         self.refresh_manual_controls()
         if not silent:self.log('已断开，返回离线预览；未发送张手命令。')
 
     def toggle_arm(self):
-        enabled=self.armed.get();self.armed.set(False);self.clear_source();self.gate.stop()
+        enabled = self.armed.get()
+        self.armed.set(False)
+        if self.arm_pending or not self.gate.connected:
+            return
         if enabled:
-            if not self.gate.connected:
-                self.log('请先连接机器人。当前仍为离线预览。');return
-            self.arm_pending=True;self.arm_check.configure(state='disabled');self.transport.read_positions()
+            if self.gate.recovery_id is not None:
+                return
+            self.clear_source()
+            self.arm_pending = True
+            self.refresh_arm_button()
+            self.transport.read_positions()
             self.log('正在读取当前位置，随后启用电机。')
-        else:
-            self.arm_pending=False;self.gate.arm(False);self.transport.stop();self.update_mode();self.log('实机电机输出已关闭。')
+            return
+        self.gate.arm(False)
+        self.transport.stop()
+        self.update_mode()
+        self.clear_source()
+        self.log('实机电机输出已关闭。')
 
     def update_mode(self):
+        self.refresh_arm_button()
         text='●  实机已启用' if self.gate.armed else ('●  实机已连接 · 输出关闭' if self.gate.connected else '●  离线预览')
+        if self.gate.connected and self.gate.recovery_id is not None:
+            text = '●  实机已连接 · 位置对齐中'
         self.mode_text.configure(text=text,fg='#9b481e' if self.gate.armed else ACCENT)
         self.refresh_manual_controls()
 
@@ -672,9 +747,24 @@ class App:
         kind=event.get('type')
         if kind in ('ready','positions'):
             pose=event.get('positions')
+            recovery_id=event.get('recovery_id')
+            if recovery_id is not None:
+                if (not self.gate.connected or self.gate.recovery_id != recovery_id or pose is None
+                        or not self.transport.finish_recovery(recovery_id)):
+                    return
+                self.gate.align_to_readback(pose)
+                if self.live.get():
+                    self.set_sliders(pose)
+                    self._manual_preview=False
+                if self.following:
+                    self._vision_frame_after=time.monotonic()
+                if self.arm_pending:
+                    self.transport.read_positions()
+                if self.gate.armed:
+                    self.log('保持位置已对齐，电机仍已启用，可以继续控制。')
             if kind=='ready':
                 self.gate.connected=True;self.gate.simulation=False
-                self.connect_btn.configure(state='normal');self.arm_check.configure(state='normal')
+                self.connect_btn.configure(state='normal')
             if pose is not None:
                 self.gate.synchronize(pose)
                 self.actual_text.configure(text='最近读取（非实时）\n'+'  '.join(f'{x:.1f}' for x in pose)+'\n顺序：横向 / 弯曲 / 食 / 中 / 无 / 小')
@@ -682,8 +772,8 @@ class App:
                 # pose the user deliberately prepared in the preview.
                 if not self.gate.armed and (not getattr(self,'_manual_preview',False) or (getattr(self,'live',None) is not None and self.live.get())):
                     self.set_sliders(pose);self._manual_preview=False
-            if self.arm_pending and pose is not None:
-                self.arm_pending=False;self.gate.arm(True);self.armed.set(True);self.arm_check.configure(state='normal')
+            if self.arm_pending and pose is not None and recovery_id is None and self.gate.recovery_id is None:
+                self.arm_pending=False;self.gate.arm(True);self.armed.set(True)
                 self.log('电机输出已启用，当前位置保持不动；等待你的控制命令。')
             self.update_mode()
             if kind=='ready':
@@ -692,17 +782,41 @@ class App:
         elif kind=='timing':
             self.output_rate.configure(text=f'实测命令输出：{event["hz"]:.1f} Hz  ·  最近最大间隔 {event["max_gap_ms"]:.1f} ms')
         elif kind=='motion_stopped':
-            if event.get('applied') is not None:self.gate.current=valid_pose(event['applied'])
-            self.clear_source();self.gate.arm(False);self.armed.set(False);self.arm_pending=False
-            self.arm_check.configure(state='normal');self.update_mode()
-            self.log('控制输入超时，后续动作已取消并保持最后目标；请重新启用实机输出。')
+            self.hold_interrupted_motion(event)
         elif kind in ('error','disconnected'):
             self.clear_source();self.gate.disconnect();self.armed.set(False);self.arm_pending=False
-            self.connect_btn.configure(state='normal');self.arm_check.configure(state='normal')
+            self.connect_btn.configure(state='normal');self.refresh_arm_button()
             self.mode_text.configure(text='●  连接异常 · 输出关闭',fg='#9b342d')
             self.refresh_manual_controls()
             self.log(str(event.get('message',kind)))
         elif kind=='status':self.log(event.get('message',''))
+
+    def hold_interrupted_motion(self, event):
+        if not self.gate.connected:
+            return
+        recovery_id = event.get('recovery_id')
+        if recovery_id is not None:
+            if self.transport.recovery_id != recovery_id or self.gate.recovery_id == recovery_id:
+                return
+        elif not self.gate.armed or self.gate.recovery_id is not None:
+            return
+        self.gate.hold_for_readback(recovery_id, event.get('applied'))
+        if self.player.running and not self._previewing_gesture:
+            self.player.stop()
+            self.was_playing=False
+            self.play_label.configure(text='动作已暂停，可重新执行')
+        if self.following:
+            self._vision_waiting=True
+            self._vision_resume=None
+            self._vision_frame_after=time.monotonic()
+            self.follow_button.configure(text='停止模仿（等待新画面）')
+        if self.live.get() and self.gate.armed:
+            self.set_sliders(self.gate.current)
+            self._manual_preview=False
+        self.update_mode()
+        if self.gate.armed:
+            self.log('控制输入短暂中断，保持当前姿态，正在对齐位置。' if recovery_id is not None
+                     else '控制输入短暂中断，电机仍已启用，等待新的控制输入。')
 
     def toggle_camera(self):
         if self._camera_stopping:return
@@ -780,6 +894,8 @@ class App:
         if self.worker is None or self._camera_stopping:return
         kind=event.get('type')
         if kind=='frame':
+            if not self.camera_label.winfo_ismapped():
+                return
             try:
                 if hasattr(self,'vision_rate'):
                     self.vision_rate.configure(text=f'实测识别：{event.get("fps",0):.1f} 帧/秒 · 丢手保持，3 秒内恢复自动续接')
@@ -801,6 +917,8 @@ class App:
             self.vision_status.configure(text='右手连续追踪  ·  '+('正在模仿' if self.following else '仅预览')+
                                          ('' if self.latest_raw is not None else ' · 拇指横向暂时保持'))
             if self.following:
+                if self.gate.recovery_id is not None or timestamp < getattr(self,'_vision_frame_after',0.0):
+                    return
                 if getattr(self,'_vision_waiting',False):
                     self._vision_waiting=False
                     self._vision_resume=(timestamp,self.gate.current[:])

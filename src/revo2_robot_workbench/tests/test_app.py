@@ -32,6 +32,8 @@ class AppStateTests(unittest.TestCase):
         self.app = App.__new__(App)
         self.app.root = mock.Mock()
         self.app.transport = mock.Mock()
+        self.app.transport.recovery_id = None
+        self.app.transport.finish_recovery.return_value = True
         self.app.gate = OutputGate(self.app.transport.set_pose, rate=60)
         self.app.gate.simulation = False
         self.app.gate.connected = True
@@ -377,17 +379,140 @@ class AppStateTests(unittest.TestCase):
         self.assertFalse(self.app.following)
         self.assertEqual(self.app.gate.target,[24]*6)
 
-    def test_bridge_source_expiry_disarms_and_does_not_replay_old_target(self):
-        self.app.player.start(self._action(),[24]*6,100)
-        self.app.gate.set_target([80]*6,'play')
-        self.app.handle_transport({'type':'motion_stopped','reason':'source_timeout','applied':[31.5]*6})
-        self.assertFalse(self.app.gate.armed)
+    def test_bridge_timeout_holds_last_published_pose_until_a_fresh_drag(self):
+        self.app.live = SimpleNamespace(get=lambda: True)
+        self.app._updating_sliders = False
+        self.app.slider_labels = [mock.Mock() for _ in range(6)]
+        self.app.slider_pose = mock.Mock(return_value=[80] * 6)
+        self.app.play(self._action())
+        self.app.gate.set_target([80] * 6, '动作播放')
+        held = [29, 36, 31.5, 22, 17, 33]
+        expired = {'type': 'motion_stopped', 'reason': 'source_timeout',
+                   'version': 7, 'recovery_id': 2, 'applied': held}
+        self.app.transport.recovery_id = 2
+        self.app.handle_transport(expired)
+        self.assertTrue(self.app.gate.connected)
+        self.assertTrue(self.app.gate.armed)
+        self.assertNotIn(mock.call(False), self.app.armed.set.call_args_list)
         self.assertFalse(self.app.player.running)
-        self.assertEqual(self.app.gate.current,[31.5]*6)
-        self.assertEqual(self.app.gate.target,[31.5]*6)
-        self.clock.return_value=101
+        self.assertEqual(self.app.gate.current, held)
+        self.assertEqual(self.app.gate.target, held)
+        self.clock.return_value = 101.0
         self.app.tick()
         self.app.transport.set_pose.assert_not_called()
+
+        measured = [27, 35, 33, 21, 18, 31]
+        readback = {'type': 'positions', 'recovery_id': 2, 'positions': measured}
+        self.app.handle_transport(readback)
+        self.app.transport.finish_recovery.assert_called_once_with(2)
+        self.app.transport.recovery_id = None
+        self.assertEqual(self.app.gate.current, measured)
+        self.assertEqual(self.app.gate.target, measured)
+        self.app.transport.set_pose.assert_not_called()
+        self.app.on_slider(2, 65)
+        self.clock.return_value = 101.1
+        self.app.tick()
+        target = measured.copy()
+        target[2] = 65
+        self.assertEqual(self.app.gate.target, target)
+        sent = self.app.transport.set_pose.call_args.args[0]
+        self.assertGreater(sent[2], measured[2])
+        self.assertEqual(sent[:2] + sent[3:], measured[:2] + measured[3:])
+        self.app.handle_transport(expired)
+        self.app.handle_transport(readback)
+        self.app.handle_transport(dict(expired, recovery_id=1))
+        self.app.handle_transport(dict(readback, recovery_id=1))
+        self.assertEqual(self.app.gate.target, target)
+        self.assertEqual(self.app.gate.current, sent)
+
+    def test_ui_timeout_preserves_recording_and_only_resumes_from_fresh_camera_frames(self):
+        self._start_recording()
+        self.app.worker = SimpleNamespace(running=True)
+        self.app.latest_vision = 100.4
+        held = self.app.gate.current.copy()
+
+        def camera_frame(now, captured_at):
+            self.clock.return_value = now
+            self.app.handle_vision({'type': 'pose', 'pose': [78] * 6, 'raw': [18] * 6,
+                                    'timestamp': captured_at})
+            self.app.tick()
+
+        self.app.transport.recovery_id = 3
+        self.app.handle_transport({'type': 'motion_stopped', 'reason': 'ui_timeout',
+                                   'recovery_id': 3})
+        self.assertTrue(self.app.gate.connected)
+        self.assertTrue(self.app.gate.armed)
+        self.assertTrue(self.app.following)
+        self.assertTrue(self.app.recording)
+        camera_frame(100.45, 100.44)
+        self.assertEqual(self.app.gate.current, held)
+        self.assertEqual(self.app.gate.target, held)
+        measured = [41] * 6
+        self.clock.return_value = 100.5
+        self.app.handle_transport({'type': 'positions', 'recovery_id': 3, 'positions': measured})
+        self.app.transport.recovery_id = None
+        # This recent frame was queued before readback completed.
+        camera_frame(100.53, 100.49)
+        self.assertEqual(self.app.gate.target, measured)
+        camera_frame(100.55, 100.55)
+        self.assertEqual(self.app.gate.current, measured)
+        self.app.transport.set_pose.assert_not_called()
+        camera_frame(100.68, 100.68)
+        self.assertTrue(all(41 < value < 78 for value in self.app.gate.target))
+        self.app.transport.set_pose.assert_called()
+        camera_frame(100.94, 100.94)
+        self.assertEqual(self.app.gate.target, [78] * 6)
+        self.assertTrue(self.app.following)
+        self.assertTrue(self.app.recording)
+
+    def test_late_timeout_keeps_manually_disabled_output_off(self):
+        self.app.transport.recovery_id = 7
+        self.app.handle_transport({'type': 'motion_stopped', 'reason': 'source_timeout',
+                                   'recovery_id': 7, 'applied': [31.5] * 6})
+        self.app.armed.get.return_value = False
+        self.app.toggle_arm()
+        self.assertFalse(self.app.gate.armed)
+        self.assertEqual(self.app.gate.recovery_id, 7)
+        self.app.handle_transport({'type': 'motion_stopped', 'reason': 'source_timeout',
+                                   'recovery_id': 7, 'applied': [31.5] * 6})
+        self.app.handle_transport({'type': 'positions', 'recovery_id': 7, 'positions': [32] * 6})
+        self.app.transport.finish_recovery.assert_called_once_with(7)
+        self.app.transport.recovery_id = None
+        self.assertIsNone(self.app.gate.recovery_id)
+        self.assertEqual(self.app.gate.target, [32] * 6)
+        self.assertTrue(self.app.gate.connected)
+        self.assertFalse(self.app.gate.armed)
+        self.app.tick()
+        self.app.transport.set_pose.assert_not_called()
+
+    def test_legacy_timeout_without_readback_id_holds_without_replaying(self):
+        self.app.gate.set_target([75] * 6, '手动调节')
+        self.app.handle_transport({'type': 'motion_stopped', 'reason': 'ui_timeout'})
+        self.app.tick()
+        self.assertTrue(self.app.gate.armed)
+        self.assertEqual(self.app.gate.target, [24] * 6)
+        self.app.transport.set_pose.assert_not_called()
+
+    def test_late_timeout_after_connection_or_hardware_failure_cannot_enable_output(self):
+        for kind in ('error', 'disconnected'):
+            with self.subTest(kind=kind):
+                self.app.handle_transport({'type': 'ready', 'positions': [24] * 6})
+                self.app.gate.arm(True)
+                self.app.transport.recovery_id = 8
+                self.app.handle_transport({'type': 'motion_stopped', 'reason': 'ui_timeout',
+                                           'recovery_id': 8})
+                self.app.handle_transport({'type': kind, 'message': '设备连接异常'})
+                self.app.transport.recovery_id = None
+                readback = {'type': 'positions', 'recovery_id': 8, 'positions': [31] * 6}
+                self.app.handle_transport(readback)
+                self.assertFalse(self.app.gate.connected)
+                self.assertFalse(self.app.gate.armed)
+                self.app.handle_transport({'type': 'ready', 'positions': [13] * 6})
+                self.app.handle_transport(readback)
+                self.assertEqual(self.app.gate.current, [13] * 6)
+                self.assertFalse(self.app.gate.armed)
+                self.app.tick()
+                self.app.transport.set_pose.assert_not_called()
 
     def test_repeated_manual_drag_does_not_restart_motion_source(self):
         self.app.slider_pose=mock.Mock(return_value=[60]*6)

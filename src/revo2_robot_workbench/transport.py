@@ -69,10 +69,28 @@ class Transport:
         self._last_rx = 0.0
         self._stderr = deque(maxlen=10)
         self._pose_version = 0
+        self._cancelled_version = -1
+        self._recovery_id = None
+        self._recovery_positions_ready = False
         self._connect_request = 0
         self._generation = 0
         self._source_touched = 0.0
         self._last_error = None
+
+    @property
+    def recovery_id(self):
+        with self._mutex:
+            return self._recovery_id
+
+    def finish_recovery(self, recovery_id):
+        """The GUI consumed this stop and aligned its gate with measured feedback."""
+        with self._mutex:
+            if (not self.connected or self._recovery_id != recovery_id
+                    or not self._recovery_positions_ready):
+                return False
+            self._recovery_id = None
+            self._recovery_positions_ready = False
+            return True
 
     @property
     def connected(self):
@@ -117,6 +135,8 @@ class Transport:
 
     def _start_locked(self, base):
         self._generation += 1
+        self._recovery_id = None
+        self._recovery_positions_ready = False
         self._halt = threading.Event()
         self._wake = threading.Event()
         self._ready = False
@@ -128,33 +148,65 @@ class Transport:
                                         name="HandWorkbenchSSH")
         self._thread.start()
 
+    def _begin_recovery_locked(self, reason, version, applied=None):
+        if self._recovery_id is not None or version <= self._cancelled_version:
+            return
+        # Versions span connections. This barrier invalidates every target
+        # issued before the pause, including frames still in the SSH pipe.
+        self._pose = None
+        self._pose_version += 1
+        self._cancelled_version = self._recovery_id = self._pose_version
+        self._recovery_positions_ready = False
+        self._controls.clear()
+        event = {"type": "motion_stopped", "reason": reason, "version": version,
+                 "recovery_id": self._recovery_id, "message": "运动输入超时，已停止旧动作并正在读取六轴位置"}
+        if applied is not None:
+            event["applied"] = applied
+        self._controls.append(("stop", event))
+        self._wake.set()
+
+    def _check_source_locked(self, now):
+        if self._pose is not None and now - self._source_touched > SOURCE_TIMEOUT:
+            self._begin_recovery_locked("ui_timeout", self._pose_version)
+
     def set_pose(self, pose):
         values = validate_pose(pose)
         with self._mutex:
             if not self.connected:
                 self._emit({"type": "error", "message": "尚未完成机器人只读连接，未发送动作"})
                 return
+            now = time.monotonic()
+            self._check_source_locked(now)
+            if self._recovery_id is not None:
+                return
             # Latest wins. Never queue a camera's stale poses behind network I/O.
             self._pose = values
             self._pose_version += 1
-            self._source_touched = time.monotonic()
+            self._source_touched = now
         self._wake.set()
 
     def touch(self):
         """GUI-thread liveness lease; background SSH pings cannot renew it."""
         with self._mutex:
-            self._source_touched = time.monotonic()
+            now = time.monotonic()
+            self._check_source_locked(now)
+            self._source_touched = now
 
     def read_positions(self):
         self._control("read_positions")
 
     def stop(self):
         with self._mutex:
+            if self._recovery_id is not None:
+                # Already holding. Keep the only pending read that can release
+                # this barrier, even if the operator switches mode or disarms.
+                return
             self._pose = None
             self._pose_version += 1
+            self._cancelled_version = self._pose_version
             self._controls.clear()
             if self.connected:
-                self._controls.appendleft("stop")
+                self._controls.appendleft(("stop", None))
         self._wake.set()
 
     def close(self):
@@ -166,6 +218,9 @@ class Transport:
     def _request_close_locked(self):
         self._pose = None
         self._pose_version += 1
+        self._cancelled_version = self._pose_version
+        self._recovery_id = None
+        self._recovery_positions_ready = False
         self._ready = False
         self._controls.clear()
         self._halt.set()
@@ -188,8 +243,10 @@ class Transport:
             if not self.connected:
                 self._emit({"type": "error", "message": "机器人尚未连接"})
                 return
-            if command not in self._controls:
-                self._controls.append(command)
+            if self._recovery_id is not None:
+                return
+            if (command, None) not in self._controls:
+                self._controls.append((command, None))
         self._wake.set()
 
     def _send(self, process, command, **data):
@@ -224,14 +281,27 @@ class Transport:
                         if generation != self._generation or halt.is_set():
                             return
                         self._ready = True
+                elif event.get("type") == "positions" and event.get("recovery_id") is not None:
+                    with self._mutex:
+                        if event["recovery_id"] != self._recovery_id or self._recovery_positions_ready:
+                            continue
+                        self._recovery_positions_ready = True
                 elif event.get("type") == "ack" and event.get("command") == "set_pose" and event.get("reached"):
                     with self._mutex:
                         if self._pose_version == event.get("version") and self._pose == event.get("target"):
                             self._pose = None
                 elif event.get("type") == "motion_stopped":
                     with self._mutex:
-                        if self._pose_version <= event.get("version", -1):
-                            self._pose = None
+                        if generation != self._generation or halt.is_set():
+                            return
+                        version = event["version"]
+                        if isinstance(version, bool) or not isinstance(version, int) or not 0 <= version <= self._pose_version:
+                            raise ValueError("机器人返回了无效的停止版本")
+                        applied = event.get("applied")
+                        if applied is not None:
+                            applied = validate_pose(applied)
+                        self._begin_recovery_locked(event["reason"], version, applied)
+                    continue
                 elif event.get("type") == "error":
                     halt.set()
                 self._emit(event)
@@ -296,16 +366,11 @@ class Transport:
                 command = None
                 pose = None
                 pose_version = None
-                source_expired = False
+                recovery_event = None
                 with self._mutex:
-                    if self._pose is not None and now - self._source_touched > SOURCE_TIMEOUT:
-                        self._pose = None
-                        self._pose_version += 1
-                        self._controls.clear()
-                        self._controls.appendleft("stop")
-                        source_expired = True
+                    self._check_source_locked(now)
                     if self.connected and self._controls:
-                        command = self._controls.popleft()
+                        command, recovery_event = self._controls.popleft()
                     elif self.connected and self._pose is not None and now >= next_send:
                         command, pose = "set_pose", self._pose[:]
                         pose_version = self._pose_version
@@ -314,13 +379,16 @@ class Transport:
                 # Pipe writes can block: NEVER hold the GUI's state mutex here.
                 # A target selected before stop/new input is discarded. A write
                 # already in flight cannot be recalled; stop follows it in order.
-                if source_expired:
-                    self._emit({"type": "motion_stopped", "reason": "ui_timeout",
-                                "message": "界面动作源超时，已取消后续目标并保持最后下发姿态"})
                 if command and not halt.is_set():
                     if pose is not None and pose_version != self._pose_version:
                         continue
-                    self._send(process, command, **({"pose": pose, "version": pose_version} if pose is not None else {}))
+                    data = {"pose": pose, "version": pose_version} if pose is not None else {}
+                    if recovery_event is not None:
+                        # Deliver the pause before sending its paired read;
+                        # application callbacks run outside the state mutex.
+                        self._emit(recovery_event)
+                        data["recovery_id"] = recovery_event["recovery_id"]
+                    self._send(process, command, **data)
                     if command == "set_pose":
                         next_send += SEND_INTERVAL
                         if next_send <= time.monotonic():
@@ -343,6 +411,8 @@ class Transport:
             with self._mutex:
                 self._ready = False
                 self._pose = None
+                self._recovery_id = None
+                self._recovery_positions_ready = False
             if process is not None:
                 try:
                     if process.poll() is None:

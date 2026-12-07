@@ -29,6 +29,7 @@ class OutputGate:
         self.simulation = True
         self.connected = False
         self.armed = False
+        self.recovery_id = None
         self.owner = "保持"
         self.last_tick = None
         self.last_send = None
@@ -53,8 +54,24 @@ class OutputGate:
         self.next_send = None
 
     def set_target(self, pose, owner):
+        if self.recovery_id is not None:
+            return
         self.target = valid_pose(pose)
         self.owner = owner
+
+    def hold_for_readback(self, recovery_id, applied):
+        """Keep the operator's output setting but discard the interrupted trajectory."""
+        if applied is not None:
+            self.current = valid_pose(applied)
+        self.stop()
+        self.recovery_id = recovery_id
+
+    def align_to_readback(self, positions):
+        self.actual = valid_pose(positions)
+        self.current = self.actual.copy()
+        self.stop()
+        self.last_tick = self.last_send = self.next_send = None
+        self.recovery_id = None
 
     def stop(self):
         self.target = self.current.copy()
@@ -62,6 +79,7 @@ class OutputGate:
 
     def disconnect(self):
         self.stop()
+        self.recovery_id = None
         self.armed = False
         self.connected = False
         self.actual = None
@@ -82,7 +100,7 @@ class OutputGate:
         # Dispatch fractional positions at 50 Hz. After a scheduler stall, do
         # not catch up by jumping through all the missed trajectory positions.
         step = self.rate * min(0.04, max(0.0, elapsed))
-        if not self.simulation and not self.armed:
+        if self.recovery_id is not None or (not self.simulation and not self.armed):
             return False
         next_pose = [a + max(-step, min(step, b - a)) for a, b in zip(self.current, self.target)]
         if all(abs(a - b) < 0.001 for a, b in zip(next_pose, self.current)):

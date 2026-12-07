@@ -301,6 +301,7 @@ class Session:
         self.target_id = None
         self.target_version = -1
         self.cancelled_version = -1
+        self.awaiting_stop = False
         self.pending_read = None
         self.closed = False
         self.published = 0
@@ -328,19 +329,25 @@ class Session:
         if self.follower is not None:
             self.follower.hold()
         if reason is not None:
+            # Newer version numbers already in the SSH pipe can still belong
+            # to the expired trajectory. Wait for the client's stop barrier.
+            self.awaiting_stop = True
             self.emit({"type": "motion_stopped", "reason": reason,
                        "version": self.cancelled_version, "applied": self.applied[:],
                        "message": "Target source expired; holding last published position"})
 
-    def _read_positions(self, request_id):
+    def _read_positions(self, request_id, recovery_id):
         positions = validate_pose(self.hand.read_positions())
-        self.emit({"type": "positions", "positions": positions, "id": request_id,
-                   "axis_order": AXIS_ORDER, "unit": "percent"})
+        feedback = {"type": "positions", "positions": positions, "id": request_id,
+                    "axis_order": AXIS_ORDER, "unit": "percent"}
+        if recovery_id is not None:
+            feedback["recovery_id"] = recovery_id
         # Feedback refresh is explicitly requested, not inserted every two idle
         # seconds or at motion start. Blocking CAN reads never interrupt motion.
         self.applied = positions[:]
         self.follower = SmoothFollower(positions)
         self.next_tick = self.clock() + TICK_INTERVAL
+        self.emit(feedback)
 
     def handle(self, message, received_at=None):
         if not isinstance(message, dict):
@@ -357,13 +364,22 @@ class Session:
             self.cancel()
             self.closed = True
         elif command == "read_positions":
-            self.pending_read = (request_id,)
+            if self.pending_read is None:
+                self.pending_read = (request_id, None)
             self.emit({"type": "ack", "command": command, "id": request_id,
                        "deferred": True})
             return
         elif command == "stop":
             self.cancel()
-            self.pending_read = None
+            self.awaiting_stop = False
+            recovery_id = message.get("recovery_id")
+            if recovery_id is not None:
+                if isinstance(recovery_id, bool) or not isinstance(recovery_id, int) or recovery_id < 0:
+                    raise ValueError("Invalid recovery identifier")
+                self.cancelled_version = max(self.cancelled_version, recovery_id)
+                self.pending_read = (request_id, recovery_id)
+            elif self.pending_read is None or self.pending_read[1] is None:
+                self.pending_read = None
         elif command == "set_pose":
             target = validate_pose(message.get("pose"))
             version = message.get("version", request_id if isinstance(request_id, int) else 0)
@@ -372,10 +388,24 @@ class Session:
             received_at = now if received_at is None else received_at
             if self.target is not None and now - self.last_source > SOURCE_TIMEOUT:
                 self.cancel("source_timeout")
-            if now - received_at > SOURCE_TIMEOUT or version <= self.cancelled_version or version < self.target_version:
+            completed = self.target is None and version == self.target_version
+            reading_hold = self.pending_read is not None and self.pending_read[1] is not None
+            stale = self.awaiting_stop or reading_hold or version <= self.cancelled_version or version < self.target_version
+            if not stale and not completed and now - received_at > SOURCE_TIMEOUT:
+                self.target_version = version
+                self.cancel("source_timeout")
+                stale = True
+            if stale:
                 self.emit({"type": "ack", "command": command, "id": request_id,
                            "version": version, "rejected": "stale_target", "reached": False,
                            "target": target, "applied": self.applied[:]})
+                return
+            if completed:
+                # An endpoint ACK can cross a retry on the wire. The hand is
+                # already holding this version; do not start another lease.
+                self.emit({"type": "ack", "command": command, "id": request_id,
+                           "version": version, "reached": True, "target": target,
+                           "applied": self.applied[:]})
                 return
             self.target, self.target_id, self.target_version = target, request_id, version
             self.last_source = received_at
@@ -394,8 +424,8 @@ class Session:
         if self.target is None:
             self.write_times.clear()
             if self.pending_read is not None:
-                request_id, self.pending_read = self.pending_read[0], None
-                self._read_positions(request_id)
+                request, self.pending_read = self.pending_read, None
+                self._read_positions(*request)
             self.next_tick = now + TICK_INTERVAL
             return
         if now + 1e-9 < self.next_tick:
