@@ -14,6 +14,7 @@ from tkinter import ttk, messagebox, simpledialog, filedialog
 
 from control import OutputGate, valid_pose
 from motion import Frame, Gesture, Library, Playback, Recorder
+from keyframe_table import KeyframeTable
 from transport import Transport
 
 HERE = Path(__file__).resolve().parent
@@ -318,14 +319,8 @@ class App:
         self.edit_duration=tk.DoubleVar(value=1.0)
         label(row,'过渡秒数',10,MUTED).pack(side='left',padx=8)
         ttk.Spinbox(row,from_=.1,to=30,increment=.1,textvariable=self.edit_duration,width=6).pack(side='left')
-        columns=('time','aux','flex','index','middle','ring','pinky')
         timeline_frame=tk.Frame(card,bg=PANEL);timeline_frame.pack(fill='both',expand=True,padx=16,pady=(0,12))
-        self.timeline=ttk.Treeview(timeline_frame,columns=columns,show='headings',selectmode='browse',height=10)
-        for c,t in zip(columns,['过渡 / 秒','拇指横向','拇指弯曲','食指','中指','无名指','小指']):
-            self.timeline.heading(c,text=t);self.timeline.column(c,width=70,minwidth=45,anchor='center',stretch=True)
-        scroll=ttk.Scrollbar(timeline_frame,orient='vertical',command=self.timeline.yview)
-        scroll.pack(side='right',fill='y');self.timeline.configure(yscrollcommand=scroll.set)
-        self.timeline.pack(side='left',fill='both',expand=True)
+        self.timeline=KeyframeTable(timeline_frame,height=10)
         self.timeline.bind('<<TreeviewSelect>>',self.frame_select)
         row=tk.Frame(card,bg=PANEL);row.pack(fill='x',padx=16,pady=(0,8))
         for title,fn in [('＋ 添加滑块姿态',self.add_frame),('替换选中帧',self.replace_frame),('移除帧',self.remove_frame),('↑',lambda:self.move_frame(-1)),('↓',lambda:self.move_frame(1))]:
@@ -399,6 +394,7 @@ class App:
         tmp.write_text(json.dumps(values,ensure_ascii=False,indent=2),encoding='utf-8');tmp.replace(p)
 
     def show_page(self,name):
+        self.active_page=name
         for n,p in self.pages.items():
             p.pack_forget();self.nav_buttons[n].configure(bg=EDGE if n==name else BG,fg=ACCENT if n==name else MUTED)
         self.pages[name].pack(fill='both',expand=True)
@@ -586,10 +582,7 @@ class App:
         self.edit_id=None;self.edit_frames=[];self.edit_name.set('我的新手势');self.render_timeline()
 
     def render_timeline(self,selection=None):
-        for item in self.timeline.get_children():self.timeline.delete(item)
-        for i,f in enumerate(self.edit_frames):
-            self.timeline.insert('','end',iid=str(i),values=[f'{f.duration:.2f}']+[f'{x:.0f}' for x in f.pose])
-        if selection is not None and 0<=selection<len(self.edit_frames):self.timeline.selection_set(str(selection))
+        self.timeline.set_frames(self.edit_frames,selection)
 
     def frame_select(self,event=None):
         rows=self.timeline.selection()
@@ -982,7 +975,8 @@ class App:
             if now+.001>=getattr(self,'_next_draw',0.0):
                 if pose is not None:self.set_sliders(pose)
                 if self.hand_view.winfo_ismapped():
-                    preview=self.slider_pose() if getattr(self,'_manual_preview',False) and not self.following else self.gate.current
+                    editing = self.active_page == '手势编辑'
+                    preview=self.slider_pose() if editing or (getattr(self,'_manual_preview',False) and not self.following) else self.gate.current
                     self.hand_view.draw(preview)
                 self._last_draw=now
                 self._next_draw=getattr(self,'_next_draw',now)+.02

@@ -71,7 +71,14 @@ def install(m):
         for n,p in self.pages.items():
             p.pack_forget()
             self.nav_buttons[n].configure(bg='#ffffff' if n==name else nav,fg=ACCENT if n==name else nav_text)
+        self.active_page = name
         self.pages[name].pack(fill='both',expand=True)
+        self.hand_view.pack_forget()
+        if name in ('舞台演示', '手势编辑'):
+            host = self.editor_preview_host if name == '手势编辑' else self.stage_preview_host
+            self.hand_view.pack(in_=host, fill='both', expand=True)
+            if name == '手势编辑':
+                self.hand_view.draw(self.slider_pose())
 
     def controls(self):
         top=tk.Frame(self.controls,bg=PANEL);top.pack(fill='x',padx=14,pady=(13,4))
@@ -133,11 +140,14 @@ def install(m):
         status=tk.Frame(viewport,bg=PANEL);status.pack(side='bottom',fill='x',padx=16,pady=(0,8))
         self.play_label=L(status,'待命 · 保持当前目标',10,ACCENT);self.play_label.pack(anchor='w')
         self.progress=ttk.Progressbar(status,maximum=1);self.progress.pack(fill='x',pady=(4,0))
-        self.hand_view=m.HandView(viewport,height=330);self.hand_view.pack(fill='both',expand=True,padx=4,pady=2)
+        self.stage_preview_host=tk.Frame(viewport,bg=PANEL)
+        self.stage_preview_host.pack(fill='both',expand=True,padx=4,pady=2)
+        # Both pages display the same canvas and own a single renderer.
+        self.hand_view=m.HandView(self.content,height=330)
 
     def editor(self,page):
         L(page,'手势编辑',17,FG,True).pack(anchor='w')
-        L(page,'调节目标姿态，添加关键帧并设置时间，然后保存。',10,MUTED).pack(anchor='w',pady=(3,10))
+        L(page,'拖动滑条查看手型，再添加或替换关键帧。',10,MUTED).pack(anchor='w',pady=(3,10))
         footer=tk.Frame(page,bg=BG);footer.pack(side='bottom',fill='x',pady=(10,0))
         for title,fn,kind in [('另存新动作',lambda:self.save_editor(False),'primary'),('保存修改',lambda:self.save_editor(True),'normal'),('预演草稿',self.preview_editor,'normal'),('新建',self.new_editor,'normal'),('删除自定义动作',self.delete_gesture,'normal')]:
             B(footer,title,fn,kind,padx=8,pady=7).pack(side='left',padx=(0,5))
@@ -152,13 +162,28 @@ def install(m):
         tools=tk.Frame(card,bg=PANEL);tools.pack(side='bottom',fill='x',padx=14,pady=(5,2))
         for title,fn in [('＋ 添加姿态',self.add_frame),('替换选中帧',self.replace_frame),('移除帧',self.remove_frame),('↑',lambda:self.move_frame(-1)),('↓',lambda:self.move_frame(1))]:
             B(tools,title,fn,padx=8,pady=7).pack(side='left',padx=(0,5))
-        lf=tk.Frame(card,bg=PANEL);lf.pack(fill='both',expand=True,padx=14,pady=(0,4))
-        cols=('time','aux','flex','index','middle','ring','pinky')
-        self.timeline=ttk.Treeview(lf,columns=cols,show='headings',selectmode='browse',height=8)
-        for c,t in zip(cols,['过渡 / 秒','拇指横向','拇指弯曲','食指','中指','无名指','小指']):
-            self.timeline.heading(c,text=t);self.timeline.column(c,width=70,minwidth=45,anchor='center',stretch=True)
-        sc=ttk.Scrollbar(lf,orient='vertical',command=self.timeline.yview);sc.pack(side='right',fill='y')
-        self.timeline.configure(yscrollcommand=sc.set);self.timeline.pack(side='left',fill='both',expand=True)
+        panes=tk.Frame(card,bg=PANEL)
+        panes.pack(fill='both',expand=True,padx=14,pady=(0,4))
+        panes.grid_propagate(False)
+        lf=tk.Frame(panes,bg=PANEL)
+        self.editor_preview_host=tk.Frame(panes,bg=PANEL)
+
+        def arrange_panes(event):
+            wide = event.width >= 800
+            column = 1 if wide else 0
+            if self.editor_preview_host.grid_info().get('column') == column:
+                return
+            # Give the joint columns the whole width on smaller displays.
+            panes.columnconfigure(0,weight=3,uniform='columns')
+            panes.columnconfigure(1,weight=2 if wide else 0,uniform='columns' if wide else '')
+            panes.rowconfigure(0,weight=1,uniform='rows')
+            panes.rowconfigure(1,weight=0 if wide else 1,uniform='' if wide else 'rows')
+            lf.grid(row=0 if wide else 1,column=0,sticky='nsew')
+            self.editor_preview_host.grid(row=0,column=column,sticky='nsew',
+                                          padx=(8 if wide else 0,0),pady=(0,0 if wide else 6))
+
+        panes.bind('<Configure>',arrange_panes)
+        self.timeline=m.KeyframeTable(lf,height=8)
         self.timeline.bind('<<TreeviewSelect>>',self.frame_select)
 
     def vision(self,page):

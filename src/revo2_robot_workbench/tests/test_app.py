@@ -31,6 +31,7 @@ class AppStateTests(unittest.TestCase):
         # Deliberately bypass App.__init__: no Tk, Transport, camera, or robot.
         self.app = App.__new__(App)
         self.app.root = mock.Mock()
+        self.app.active_page = '舞台演示'
         self.app.transport = mock.Mock()
         self.app.transport.recovery_id = None
         self.app.transport.finish_recovery.return_value = True
