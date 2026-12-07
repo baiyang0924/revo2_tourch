@@ -28,6 +28,14 @@ class MotorButtonTests(unittest.TestCase):
         self.button = self.ui.arm_check
         self.pose = [10, 20, 30, 40, 50, 60]
 
+    def dispatch_key(self, sequence):
+        # Use the installed keyboard binding without taking the operator's
+        # Windows focus or racing another GUI test on the same desktop.
+        binding = self.button.bind(sequence) or self.button.bind_class(self.button.winfo_class(), sequence)
+        self.assertTrue(binding, sequence)
+        self.button.bind('<<TestMotorKey>>', binding)
+        self.button.event_generate('<<TestMotorKey>>')
+
     def test_button_face_and_keyboard_control_the_same_readback_gate(self):
         self.assertFalse(self.button.tk.getboolean(self.button.cget('indicatoron')))
         self.assertEqual(self.button.cget('text'), '电机离线')
@@ -63,13 +71,11 @@ class MotorButtonTests(unittest.TestCase):
         self.assertEqual(self.button.cget('text'), '已启用 · 关闭电机')
         self.assertEqual(self.button.cget('state'), 'normal')
         self.assertTrue(self.button.tk.getboolean(self.button.cget('takefocus')))
-        self.button.focus_force()
-        self.root.update()
-        self.button.event_generate('<Return>')
+        self.dispatch_key('<Return>')
         self.assertFalse(self.ui.gate.armed)
         self.hand.stop.assert_called()
         self.assertEqual(self.button.cget('text'), '启用电机')
-        self.button.event_generate('<Key-space>')
+        self.dispatch_key('<Key-space>')
         self.assertTrue(self.ui.arm_pending)
         self.assertEqual(self.hand.read_positions.call_count, 2)
         self.ui.disconnect()
@@ -82,8 +88,9 @@ class MotorButtonTests(unittest.TestCase):
         self.ui.handle_transport({'type': 'ready', 'positions': self.pose})
         self.button.invoke()
         self.ui.handle_transport({'type': 'positions', 'positions': self.pose})
-        self.ui.gate.recovery_id = 3
-        self.ui.update_mode()
+        self.hand.recovery_id = 3
+        self.ui.handle_transport({'type': 'motion_stopped', 'reason': 'source_timeout',
+                                  'recovery_id': 3, 'applied': self.pose})
         self.assertEqual(self.button.cget('text'), '对齐中 · 关闭电机')
         self.assertEqual(self.button.cget('state'), 'normal')
         self.button.invoke()
@@ -93,7 +100,8 @@ class MotorButtonTests(unittest.TestCase):
         self.assertEqual(self.button.cget('state'), 'disabled')
         self.button.invoke()
         self.hand.read_positions.assert_called_once()
-        self.ui.gate.recovery_id = None
-        self.ui.update_mode()
+        self.hand.finish_recovery.return_value = True
+        self.ui.handle_transport({'type': 'positions', 'recovery_id': 3, 'positions': self.pose})
         self.assertEqual(self.button.cget('text'), '启用电机')
+        self.assertFalse(self.ui.gate.armed)
         self.hand.set_pose.assert_not_called()
