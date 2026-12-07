@@ -10,7 +10,7 @@
 
 ## 机器人灵巧手工作台
 
-新增 [Revo2 机器人工作台](src/revo2_robot_workbench/README.md)：支持六轴目标姿态预览、模拟后应用、实时滑块控制、动作编辑和视觉示教。它通过 SSH／ROS 连接机器人，与原有 USB/485 直连 GUI 是两条独立路线。
+Revo2 机器人工作台通过 SSH／ROS 连接机器人，支持实时滑条控制、手势库模型预览、预览后应用、动作编辑和视觉示教。USB/485 直连使用项目中的独立 GUI。[工作台使用说明](src/revo2_robot_workbench/README.md)
 
 ---
 

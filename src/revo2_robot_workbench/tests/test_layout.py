@@ -9,7 +9,14 @@ from unittest.mock import patch
 import app
 
 class NoHardware:
-    def __init__(self, **kwargs): self.sent=[]
+    def __init__(self, on_event):
+        self.on_event = on_event
+        self.positions = [10, 20, 30, 40, 50, 60]
+        self.sent = []
+    def connect(self, host, user):
+        self.on_event({'type': 'ready', 'positions': self.positions.copy()})
+    def read_positions(self):
+        self.on_event({'type': 'positions', 'positions': self.positions.copy()})
     def set_pose(self,pose): self.sent.append(pose)
     def touch(self): pass
     def stop(self): pass
@@ -47,7 +54,6 @@ class LayoutTest(unittest.TestCase):
             root=tk.Tk();ui=app.App(root)
             try:
                 root.geometry('1280x760');root.update()
-                self.assertFalse(ui.live.get())
                 original=list(ui.gate.target);owner=ui.gate.owner
                 def widgets(widget):
                     yield widget
@@ -66,36 +72,6 @@ class LayoutTest(unittest.TestCase):
                 self.assertNotEqual((ui.hand_view.yaw,ui.hand_view.pitch),(36,18))
                 self.assertEqual(ui.gate.target,original)
                 self.assertFalse(ui.transport.sent)
-            finally:ui.close()
-
-    def test_actual_scale_and_mode_widgets_drive_preview_and_live(self):
-        with tempfile.TemporaryDirectory() as folder, patch.object(app,'DATA',Path(folder)), patch.object(app,'Transport',NoHardware):
-            root=tk.Tk();ui=app.App(root)
-            try:
-                root.geometry('1280x760');root.update()
-                ui.gate.simulation=False;ui.gate.connected=True
-                ui.gate.synchronize([0]*6);ui.gate.arm(True)
-                scale=next(w for w in ui.controls.winfo_children() if isinstance(w,ttk.Scale))
-                modes=next(w for w in ui.controls.winfo_children() if any(isinstance(c,ttk.Radiobutton) for c in w.winfo_children()))
-                radio={w.cget('text'):w for w in modes.winfo_children()}
-                scale.set(55);root.update()
-                ui._next_draw=0
-                deadline=time.monotonic()+.5
-                while ui.hand_view.pose[0]!=55 and time.monotonic()<deadline:
-                    root.update();time.sleep(.01)
-                self.assertAlmostEqual(ui.hand_view.pose[0],55)
-                self.assertFalse(ui.transport.sent)
-                radio['实时控制'].invoke();root.update()
-                self.assertFalse(ui.transport.sent)
-                ui.set_sliders([30]*6);root.update()
-                self.assertEqual(ui.gate.target,[0]*6)
-                self.assertFalse(ui.transport.sent)
-                scale.set(70);root.update()
-                self.assertAlmostEqual(ui.gate.target[0],70)
-                self.assertEqual(ui.gate.target[1:],[0.0]*5)
-                self.assertEqual(ui.slider_pose()[1:],[0.0]*5)
-                ui.gate.tick(time.monotonic()+.1)
-                self.assertTrue(ui.transport.sent)
             finally:ui.close()
 
     def test_compact_windows_expose_target_illustration_and_actions(self):
@@ -134,3 +110,91 @@ class LayoutTest(unittest.TestCase):
                 self.assertNotEqual(midway,baseline,axis)
                 self.assertNotEqual(end,midway,axis)
         finally:root.destroy()
+
+
+class ManualControlGuiTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        for name, value in [('DATA', Path(folder.name)), ('Transport', NoHardware)]:
+            patcher = patch.object(app, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.root = tk.Tk()
+        self.ui = app.App(self.root)
+        self.addCleanup(self.ui.close)
+        self.root.geometry('1280x760')
+        self.root.update()
+
+        def descendants(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from descendants(child)
+
+        controls = list(descendants(self.ui.controls))
+        self.scale = next(w for w in controls if isinstance(w, ttk.Scale))
+        self.buttons = {w.cget('text'): w for w in controls
+                        if isinstance(w, (ttk.Radiobutton, ttk.Button, tk.Button))}
+        self.sent = self.ui.transport.sent
+
+    def wait_for(self, condition):
+        deadline = time.monotonic() + 3
+        while not condition() and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(.005)
+        self.assertTrue(condition())
+
+    def pointer(self, event, value):
+        x, y = self.scale.coords(value)
+        self.scale.event_generate(event, x=x, y=y)
+        self.root.update()
+
+    def arm(self):
+        self.ui.connect_btn.invoke()
+        self.wait_for(lambda: self.ui.gate.connected)
+        self.ui.arm_check.invoke()
+        self.wait_for(lambda: self.ui.gate.armed)
+        self.assertEqual(self.sent, [])
+
+    def test_default_drag_sends_each_new_target_while_mouse_is_held(self):
+        self.arm()
+        self.assertTrue(self.buttons['实时控制'].instate(['selected']))
+        # Loading an editor frame may leave other sliders at unsent values.
+        self.ui.set_sliders([self.scale.get()] + [95] * 5)
+        self.pointer('<ButtonPress-1>', self.scale.get())
+        for value in (35, 70):
+            self.pointer('<B1-Motion>', value)
+            target = self.scale.get()
+            self.assertAlmostEqual(target, value, delta=1)
+            self.wait_for(lambda: self.sent and abs(self.sent[-1][0] - target) < .001)
+        self.pointer('<ButtonRelease-1>', 70)
+        self.assertTrue(all(pose[1:] == self.ui.transport.positions[1:] for pose in self.sent))
+
+        self.buttons['手势预览'].invoke()
+        sent_before = self.sent.copy()
+        self.pointer('<ButtonPress-1>', self.scale.get())
+        self.pointer('<B1-Motion>', 90)
+        self.pointer('<ButtonRelease-1>', 90)
+        preview = self.scale.get()
+        self.assertAlmostEqual(preview, 90, delta=1)
+        self.wait_for(lambda: abs(self.ui.hand_view.pose[0] - preview) < .001)
+        self.assertEqual(self.sent, sent_before)
+        self.buttons['应用手势'].invoke()
+        self.wait_for(lambda: abs(self.sent[-1][0] - preview) < .001)
+
+    def test_preview_chosen_before_arming_survives_until_explicit_mode_change(self):
+        self.buttons['手势预览'].invoke()
+        self.pointer('<ButtonPress-1>', self.scale.get())
+        self.pointer('<B1-Motion>', 80)
+        self.pointer('<ButtonRelease-1>', 80)
+        draft = self.ui.slider_pose()
+        self.assertAlmostEqual(draft[0], 80, delta=1)
+        self.arm()
+        self.assertTrue(self.buttons['手势预览'].instate(['selected']))
+        self.assertEqual(self.ui.slider_pose(), draft)
+        self.assertEqual(self.ui.gate.target, self.ui.transport.positions)
+        self.buttons['实时控制'].invoke()
+        self.assertEqual(self.ui.slider_pose(), self.ui.transport.positions)
+        tick = self.ui.gate.last_tick
+        self.wait_for(lambda: self.ui.gate.last_tick != tick)
+        self.assertEqual(self.sent, [])

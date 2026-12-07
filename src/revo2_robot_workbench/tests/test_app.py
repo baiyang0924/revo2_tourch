@@ -45,6 +45,7 @@ class AppStateTests(unittest.TestCase):
         self.app.record_started = 100.0
         self.app.following = False
         self.app.was_playing = False
+        self.app._previewing_gesture = False
         self.app.closing = False
         self.app.worker = None
         self.app._camera_stopping = False
@@ -58,10 +59,12 @@ class AppStateTests(unittest.TestCase):
         self.app.record_name = SimpleNamespace(get=lambda: "测试录制")
         self.app.speed = SimpleNamespace(get=lambda: 1.0)
         self.app.armed = mock.Mock()
+        self.app.live = SimpleNamespace(get=lambda: False)
+        self.app._active_live = False
         self.app.arm_pending = False
         for name in ("follow_button", "record_button", "play_label", "hand_view",
                      "mode_text", "connect_btn", "arm_check", "actual_text",
-                     "vision_status", "cam_button", "camera_label"):
+                     "vision_status", "cam_button", "camera_label", "manual_hint", "apply_button"):
             setattr(self.app, name, mock.Mock())
         for name in ("log", "refresh_library", "set_sliders", "_save_settings"):
             setattr(self.app, name, mock.Mock())
@@ -168,7 +171,6 @@ class AppStateTests(unittest.TestCase):
         self.app.live=SimpleNamespace(get=lambda:live)
         self.app._updating_sliders=False
         self.app._manual_preview=False
-        self.app._manual_blocked_reported=False
         self.app.slider_labels=[mock.Mock() for _ in range(6)]
         self.app.slider_pose=mock.Mock(return_value=[60.0]*6)
         self.app.set_sliders.side_effect=lambda pose:setattr(self.app.slider_pose,'return_value',list(pose))
