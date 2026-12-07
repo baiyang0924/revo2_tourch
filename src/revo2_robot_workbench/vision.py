@@ -23,6 +23,8 @@ from typing import Sequence
 
 import numpy as np
 
+from camera_devices import CameraDevice, open_selected_camera
+
 CHANNELS = ("thumb_opposition", "thumb_flex", "index", "middle", "ring", "pinky")
 DEFAULT_MODEL = Path(__file__).resolve().parent / "models" / "hand_landmarker.task"
 CONNECTIONS = ((0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7),
@@ -329,10 +331,12 @@ class CameraWorker:
 
     def __init__(self, events: queue.Queue, mapper: Mapper | None = None,
                  camera_index: int = 0, model_path: str | Path | None = None,
-                 mirror: bool = True, confidence_threshold: float = .75):
+                 mirror: bool = True, confidence_threshold: float = .75, *,
+                 camera_device: CameraDevice | None = None):
         self.events = events
         self.mapper = mapper if mapper is not None else Mapper()
         self.camera_index = int(camera_index)
+        self.camera_device = camera_device
         self.model_path = Path(model_path) if model_path else DEFAULT_MODEL
         self.mirror = bool(mirror)
         self.confidence_threshold = float(confidence_threshold)
@@ -397,12 +401,16 @@ class CameraWorker:
             detector = mp.tasks.vision.HandLandmarker.create_from_options(options)
             if self._stop.is_set():
                 return
-            capture = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
-            if not capture.isOpened():
-                capture.release()
-                capture = cv2.VideoCapture(self.camera_index)
-            if not capture.isOpened():
-                raise RuntimeError("无法打开摄像头。请检查相机编号、Windows相机权限以及是否被其他应用占用")
+            if self.camera_device is not None:
+                capture = open_selected_camera(self.camera_device)
+            else:
+                # Preserve the index-based entry point for existing callers.
+                capture = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
+                if not capture.isOpened():
+                    capture.release()
+                    capture = cv2.VideoCapture(self.camera_index)
+                if not capture.isOpened():
+                    raise RuntimeError("无法打开摄像头，请检查 Windows 相机权限及设备是否被占用")
             capture.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
             capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
             capture.set(cv2.CAP_PROP_FPS, 30)

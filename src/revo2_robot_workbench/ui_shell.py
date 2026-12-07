@@ -73,6 +73,7 @@ def install(m):
             self.nav_buttons[n].configure(bg='#ffffff' if n==name else nav,fg=ACCENT if n==name else nav_text)
         self.active_page = name
         self.pages[name].pack(fill='both',expand=True)
+        if name=='视觉手套':self.camera_picker.refresh()
         self.hand_view.pack_forget()
         if name in ('舞台演示', '手势编辑'):
             host = self.editor_preview_host if name == '手势编辑' else self.stage_preview_host
@@ -195,9 +196,9 @@ def install(m):
         self.record_button=B(record,'● 开始录制',self.toggle_record,'stop',pady=7);self.record_button.pack(side='left')
         card=tk.Frame(page,bg=PANEL);card.pack(fill='both',expand=True)
         row=tk.Frame(card,bg=PANEL);row.pack(fill='x',padx=14,pady=(10,5))
-        L(row,'摄像头').pack(side='left');self.camera_index=tk.IntVar(value=int(self.settings.get('camera',0)))
-        ttk.Spinbox(row,from_=0,to=10,textvariable=self.camera_index,width=4).pack(side='left',padx=7)
-        self.cam_button=B(row,'开启摄像头',self.toggle_camera,pady=7);self.cam_button.pack(side='left',padx=(0,5))
+        L(row,'摄像头').pack(side='left')
+        self.camera_picker=m.CameraPicker(row,self.settings,self.camera_choices_changed)
+        self.cam_button=B(row,'开启摄像头',self.toggle_camera,pady=7,state='disabled');self.cam_button.pack(side='left',padx=(0,5))
         self.follow_button=B(row,'开始模仿',self.toggle_follow,'primary',pady=7);self.follow_button.pack(side='left')
         L(card,'校准时暂停模仿；③ 拇指关节伸直，只向掌心横收。',9,MUTED,justify='left').pack(side='bottom',anchor='w',padx=14,pady=(2,8))
         controls=tk.Frame(card,bg=PANEL);controls.pack(side='bottom',fill='x',padx=14,pady=3)

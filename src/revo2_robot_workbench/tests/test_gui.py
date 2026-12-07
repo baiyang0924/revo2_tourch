@@ -15,6 +15,7 @@ class NullTransport:
 
 
 class GUIBuildTest(unittest.TestCase):
+    @patch('camera_devices.list_cameras', new=lambda: [])
     def test_native_gui_all_pages_and_editor(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(app,'DATA',Path(folder)), patch.object(app,'Transport',NullTransport):
             root=tk.Tk();root.withdraw()

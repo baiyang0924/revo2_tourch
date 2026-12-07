@@ -12,6 +12,7 @@ from collections import deque
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog
 
+from camera_picker import CameraPicker
 from control import OutputGate, valid_pose
 from motion import Frame, Gesture, Library, Playback, Recorder
 from keyframe_table import KeyframeTable
@@ -337,9 +338,8 @@ class App:
         card=tk.Frame(page,bg=PANEL);card.pack(fill='both',expand=True)
         row=tk.Frame(card,bg=PANEL);row.pack(fill='x',padx=14,pady=12)
         label(row,'摄像头').pack(side='left')
-        self.camera_index=tk.IntVar(value=int(self.settings.get('camera',0)))
-        ttk.Spinbox(row,from_=0,to=10,textvariable=self.camera_index,width=4).pack(side='left',padx=8)
-        self.cam_button=button(row,'开启摄像头',self.toggle_camera);self.cam_button.pack(side='left',padx=6)
+        self.camera_picker=CameraPicker(row,self.settings,self.camera_choices_changed)
+        self.cam_button=button(row,'开启摄像头',self.toggle_camera,state='disabled');self.cam_button.pack(side='left',padx=6)
         self.follow_button=button(row,'开始模仿',self.toggle_follow,'primary');self.follow_button.pack(side='left',padx=6)
         self.camera_label=label(card,'CAMERA OFF\n\n开启摄像头后，将右手完整放入画面。\n掌心或手背均可尝试；保持光线均匀、关节可见。',14,MUTED,justify='center')
         self.camera_label.pack(fill='both',expand=True,padx=14,pady=5)
@@ -389,7 +389,7 @@ class App:
         except (OSError, ValueError): return {}
 
     def _save_settings(self):
-        values={'host':self.host.get().strip(),'user':self.user.get().strip(),'camera':self.camera_index.get()}
+        values={'host':self.host.get().strip(),'user':self.user.get().strip(),**self.camera_picker.settings_fields()}
         p=DATA/'settings.json';tmp=p.with_suffix('.tmp')
         tmp.write_text(json.dumps(values,ensure_ascii=False,indent=2),encoding='utf-8');tmp.replace(p)
 
@@ -398,6 +398,7 @@ class App:
         for n,p in self.pages.items():
             p.pack_forget();self.nav_buttons[n].configure(bg=EDGE if n==name else BG,fg=ACCENT if n==name else MUTED)
         self.pages[name].pack(fill='both',expand=True)
+        if name=='视觉手套':self.camera_picker.refresh()
 
     def log(self,msg):
         if not hasattr(self,'logbox'): return
@@ -811,29 +812,67 @@ class App:
             self.log('控制输入短暂中断，保持当前姿态，正在对齐位置。' if recovery_id is not None
                      else '控制输入短暂中断，电机仍已启用，等待新的控制输入。')
 
-    def toggle_camera(self):
-        if self._camera_stopping:return
-        if self.worker and self.worker.running:
-            self.clear_source();self.gate.stop()
-            worker=self.worker;self._camera_stopping=True
-            threading.Thread(target=worker.stop,daemon=True).start()
-            self.cam_button.configure(text='正在关闭',state='disabled');self.vision_status.configure(text='正在释放摄像头')
-            self.latest_vision=0;self.latest_raw=None;self.raw_history.clear()
-            self.camera_label.configure(image='',text='CAMERA OFF\n\n摄像头已关闭')
-            self.root.after(100,lambda:self.finish_camera_stop(worker))
-            return
-        from vision import Mapper,CameraWorker
-        if self.mapper is None:self.mapper=Mapper(path=DATA/'calibration.json')
-        self.vision_events=queue.Queue(maxsize=8)
-        self.latest_vision=0;self.latest_raw=None;self.raw_history.clear()
-        self.worker=CameraWorker(events=self.vision_events,mapper=self.mapper,camera_index=self.camera_index.get())
-        self.worker.start();self.cam_button.configure(text='关闭摄像头');self._save_settings()
+    def camera_choices_changed(self, message):
+        self.cam_button.configure(state='normal' if self.camera_picker.selected else 'disabled')
+        if message:
+            self.vision_status.configure(text=message)
 
-    def finish_camera_stop(self,worker):
-        if self.closing:return
-        if worker.running:self.root.after(100,lambda:self.finish_camera_stop(worker));return
-        self.worker=None;self._camera_stopping=False
-        self.cam_button.configure(text='开启摄像头',state='normal');self.vision_status.configure(text='摄像头已关闭')
+    def toggle_camera(self):
+        if self._camera_stopping:
+            return
+        if self.worker is not None:
+            self.stop_camera()
+            return
+
+        device = self.camera_picker.selected
+        if device is None:
+            return
+        from vision import Mapper, CameraWorker
+        if self.mapper is None:
+            self.mapper = Mapper(path=DATA/'calibration.json')
+        self.vision_events = queue.Queue(maxsize=8)
+        self.latest_vision = 0
+        self.latest_raw = None
+        self.raw_history.clear()
+        worker = CameraWorker(events=self.vision_events, mapper=self.mapper, camera_device=device)
+        worker.start()
+        self.worker = worker
+        self.camera_picker.remember_selection()
+        self.camera_picker.set_locked(True)
+        self.cam_button.configure(text='关闭摄像头')
+        self.vision_status.configure(text=f'正在开启 {device.name}…')
+        self._save_settings()
+
+    def stop_camera(self, error=None):
+        worker = self.worker
+        self._camera_stopping = True
+        self.clear_source()
+        self.latest_vision = 0
+        self.latest_raw = None
+        self.raw_history.clear()
+        self.cam_button.configure(text='正在关闭', state='disabled')
+        self.camera_label.configure(image='', text='摄像头已关闭')
+        self.vision_status.configure(text=error or '正在释放摄像头')
+        if error:
+            self.log(error)
+        else:
+            threading.Thread(target=worker.stop, daemon=True).start()
+        self.finish_camera_stop(worker, error)
+
+    def finish_camera_stop(self, worker, error=None):
+        if self.closing or self.worker is not worker:
+            return
+        if worker.running:
+            self._camera_stop_job = self.root.after(100, lambda: self.finish_camera_stop(worker, error))
+            return
+        self._camera_stop_job = None
+        self.worker = None
+        self._camera_stopping = False
+        self.camera_picker.set_locked(False)
+        self.cam_button.configure(text='开启摄像头')
+        self.camera_choices_changed(error or '摄像头已关闭')
+        if error:
+            self.camera_picker.refresh(keep_status=True)
 
     def toggle_follow(self):
         if self.following:
@@ -924,10 +963,10 @@ class App:
                     pose=[a+(b-a)*blend for a,b in zip(resume[1],pose)]
                     if u>=1:self._vision_resume=None
                 self.gate.set_target(pose,'视觉模仿');self.set_sliders(pose)
-        elif kind in ('status','error'):
+        elif kind=='status':
             self.vision_status.configure(text=event.get('message',''))
-            if kind=='error':
-                self.clear_source();self.gate.stop();self.cam_button.configure(text='开启摄像头');self.log(event.get('message','摄像头错误'))
+        elif kind=='error':
+            self.stop_camera(event.get('message') or '摄像头错误')
 
     def tick(self):
         if self.closing:return
@@ -1004,6 +1043,8 @@ class App:
             except tk.TclError:pass
         self.clear_source();self.gate.stop();self.gate.disconnect();self.transport.close()
         self.closing=True
+        if getattr(self, '_camera_stop_job', None) is not None:
+            self.root.after_cancel(self._camera_stop_job)
         if self.worker:threading.Thread(target=self.worker.stop,daemon=True).start()
         try:self._save_settings()
         except OSError:pass
