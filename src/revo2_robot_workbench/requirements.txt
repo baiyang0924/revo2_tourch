@@ -1,0 +1,5 @@
+# Windows Python 3.10; existing local environment was verified with these versions.
+numpy>=1.26,<3
+Pillow>=10,<13
+opencv-python>=4.10,<6
+mediapipe>=0.10.5,<2

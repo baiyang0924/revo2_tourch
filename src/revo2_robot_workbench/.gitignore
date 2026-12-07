@@ -1,0 +1,4 @@
+data/
+models/*.task
+__pycache__/
+*.py[cod]
