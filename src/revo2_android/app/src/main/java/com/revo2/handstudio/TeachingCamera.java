@@ -1,25 +1,36 @@
 package com.revo2.handstudio;
 
-import android.Manifest;
 import android.app.Activity;
 import android.content.Context;
-import android.content.pm.PackageManager;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.display.DisplayManager;
+import android.view.Display;
 import android.graphics.Bitmap;
-import android.graphics.Canvas;
-import android.graphics.Color;
-import android.graphics.ImageFormat;
 import android.graphics.Matrix;
-import android.graphics.Paint;
-import android.hardware.camera2.*;
-import android.hardware.camera2.params.StreamConfigurationMap;
-import android.media.Image;
-import android.media.ImageReader;
 import android.os.Handler;
-import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Size;
 
+import androidx.camera.camera2.interop.Camera2CameraInfo;
+import androidx.camera.core.Camera;
+import androidx.camera.core.CameraInfo;
+import androidx.camera.core.CameraSelector;
+import androidx.camera.core.CameraState;
+import androidx.camera.core.ImageAnalysis;
+import androidx.camera.core.ImageProxy;
+import androidx.camera.core.Preview;
+import androidx.camera.core.UseCaseGroup;
+import androidx.camera.core.ViewPort;
+import androidx.camera.lifecycle.ProcessCameraProvider;
+import androidx.camera.view.PreviewView;
+import androidx.camera.view.transform.ImageProxyTransformFactory;
+import androidx.camera.view.transform.OutputTransform;
+import androidx.lifecycle.Lifecycle;
+import androidx.lifecycle.LifecycleOwner;
+import androidx.lifecycle.LifecycleRegistry;
+
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.mediapipe.framework.image.BitmapImageBuilder;
 import com.google.mediapipe.framework.image.MPImage;
 import com.google.mediapipe.tasks.components.containers.Category;
@@ -30,143 +41,146 @@ import com.google.mediapipe.tasks.vision.core.RunningMode;
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker;
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult;
 
-import java.nio.ByteBuffer;
-import java.util.Collections;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
-/** One explicitly opened camera. A single YUV stream feeds an upright preview and inference. */
-final class TeachingCamera {
+/** The camera feeds the viewfinder directly. Only the newest available image is analyzed. */
+final class TeachingCamera implements LifecycleOwner {
     interface Output {
-        void frame(Bitmap bitmap, boolean mirror, VisionMapper.Reading reading, long time);
+        void previewReady();
+        void reading(VisionMapper.Reading sample, float[] points, OutputTransform coordinates, long time);
         void error(String message);
     }
 
     private final Activity activity;
+    private final PreviewView view;
     private final Output output;
+    private final LifecycleRegistry lifecycle = new LifecycleRegistry(this);
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final HandlerThread thread = new HandlerThread("hand-camera");
-    private final Handler io;
-    private final AtomicBoolean pendingFrame = new AtomicBoolean();
-    private final Paint joint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final byte[][] planes = new byte[3][];
+    private final ImageProxyTransformFactory coordinates = new ImageProxyTransformFactory();
+    private final DisplayManager displays;
+    private final DisplayManager.DisplayListener rotationListener = new DisplayManager.DisplayListener() {
+        @Override public void onDisplayAdded(int id) {}
+        @Override public void onDisplayRemoved(int id) {}
+        @Override public void onDisplayChanged(int id) {
+            Display display = view.getDisplay();
+            if (display != null && display.getDisplayId() == id && preview != null && analysis != null) {
+                preview.setTargetRotation(display.getRotation());
+                analysis.setTargetRotation(display.getRotation());
+            }
+        }
+    };
+    private volatile boolean sensorUsesElapsedTime;
+    private ProcessCameraProvider provider;
+    private Preview preview;
+    private ImageAnalysis analysis;
     private volatile boolean closed;
-    private CameraDevice device;
-    private CameraCaptureSession capture;
-    private ImageReader reader;
+    // Detector, timing and thumb history belong exclusively to the analysis thread.
     private HandLandmarker detector;
-    private boolean awaitingOpen;
-    private boolean front;
-    private int sensorAngle;
-    private long previousTime;
     private double opposition = Double.NaN;
-    private int[] pixels;
-    private Bitmap rgb;
+    private long clockOffset = Long.MAX_VALUE;
+    private long lastModelTime = -1;
 
-    TeachingCamera(Activity activity, Output output) {
+    TeachingCamera(Activity activity, PreviewView view, Output output) {
         this.activity = activity;
+        this.view = view;
         this.output = output;
-        thread.start();
-        io = new Handler(thread.getLooper());
+        displays = (DisplayManager) activity.getSystemService(Context.DISPLAY_SERVICE);
+        coordinates.setUsingRotationDegrees(true);
+        // Landmarks refer to the full, rotated input bitmap, before viewport cropping.
+        coordinates.setUsingCropRect(false);
     }
 
+    @Override public Lifecycle getLifecycle() { return lifecycle; }
+
     void start(String id) {
-        io.post(() -> {
+        lifecycle.setCurrentState(Lifecycle.State.RESUMED);
+        displays.registerDisplayListener(rotationListener, main);
+        view.getPreviewStreamState().observe(this, stream -> {
+            if (!closed && stream == PreviewView.StreamState.STREAMING) output.previewReady();
+        });
+        ListenableFuture<ProcessCameraProvider> future = ProcessCameraProvider.getInstance(activity);
+        future.addListener(() -> {
             if (closed) return;
             try {
-                CameraManager cameras = (CameraManager) activity.getSystemService(Context.CAMERA_SERVICE);
-                CameraCharacteristics c = cameras.getCameraCharacteristics(id);
-                front = Integer.valueOf(CameraCharacteristics.LENS_FACING_FRONT).equals(c.get(CameraCharacteristics.LENS_FACING));
-                Integer orientation = c.get(CameraCharacteristics.SENSOR_ORIENTATION);
-                sensorAngle = orientation == null ? 0 : orientation;
-                StreamConfigurationMap streams = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-                Size size = chooseSize(streams == null ? null : streams.getOutputSizes(ImageFormat.YUV_420_888));
+                provider = future.get();
+                view.post(() -> { if (!closed) bind(id); });
+            } catch (Exception e) { fail("无法启动手机摄像头，请检查相机权限。"); }
+        }, main::post);
+    }
+
+    private void bind(String id) {
+        if (closed) return;
+        ViewPort viewport = view.getViewPort();
+        if (viewport == null) {
+            view.addOnLayoutChangeListener(new android.view.View.OnLayoutChangeListener() {
+                @Override public void onLayoutChange(android.view.View v, int l, int t, int r, int b,
+                        int oldL, int oldT, int oldR, int oldB) {
+                    if (view.getViewPort() != null) { view.removeOnLayoutChangeListener(this); bind(id); }
+                }
+            });
+            return;
+        }
+        try {
+            CameraSelector selected = new CameraSelector.Builder().addCameraFilter(candidates -> {
+                List<CameraInfo> matches = new ArrayList<>();
+                for (CameraInfo info : candidates)
+                    if (id.equals(Camera2CameraInfo.from(info).getCameraId())) matches.add(info);
+                return matches;
+            }).build();
+            CameraInfo info = selected.filter(provider.getAvailableCameraInfos()).get(0);
+            Integer source = Camera2CameraInfo.from(info).getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE);
+            sensorUsesElapsedTime = Integer.valueOf(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME).equals(source);
+            int rotation = view.getDisplay().getRotation();
+            preview = new Preview.Builder().setTargetRotation(rotation).build();
+            preview.setSurfaceProvider(view.getSurfaceProvider());
+            analysis = new ImageAnalysis.Builder().setTargetRotation(rotation)
+                    .setTargetResolution(new Size(480, 360))
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build();
+            analysis.setAnalyzer(worker, this::analyze);
+            UseCaseGroup group = new UseCaseGroup.Builder().setViewPort(viewport)
+                    .addUseCase(preview).addUseCase(analysis).build();
+            Camera camera = provider.bindToLifecycle(this, selected, group);
+            camera.getCameraInfo().getCameraState().observe(this, state -> {
+                if (state.getError() != null && !closed) fail("摄像头不可用，请关闭其他相机应用或切换镜头。");
+            });
+        } catch (RuntimeException e) { fail("无法打开所选镜头，请检查相机权限或切换镜头。"); }
+    }
+
+    private void analyze(ImageProxy frame) {
+        try {
+            if (closed) return;
+            long now = SystemClock.elapsedRealtime();
+            long sensorMs = frame.getImageInfo().getTimestamp() / 1_000_000;
+            // Some Camera2 devices use a different monotonic origin. Preserve elapsed frame age.
+            clockOffset = Math.min(clockOffset, now - sensorMs);
+            long time = sensorUsesElapsedTime ? sensorMs : sensorMs + clockOffset;
+            if (now - time > VisionPanel.TRACK_TIMEOUT_MS || sensorMs <= lastModelTime) return;
+            if (detector == null) {
                 BaseOptions base = BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build();
                 detector = HandLandmarker.createFromOptions(activity, HandLandmarker.HandLandmarkerOptions.builder()
                         .setBaseOptions(base).setRunningMode(RunningMode.VIDEO).setNumHands(2).build());
-                if (closed) return;
-                reader = ImageReader.newInstance(size.getWidth(), size.getHeight(), ImageFormat.YUV_420_888, 3);
-                reader.setOnImageAvailableListener(this::process, io);
-                if (activity.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
-                    throw new SecurityException();
-                awaitingOpen = true;
-                try {
-                    cameras.openCamera(id, cameraState, io);
-                } catch (Exception e) {
-                    awaitingOpen = false;
-                    throw e;
-                }
-            } catch (SecurityException e) {
-                fail("请在系统应用权限中允许使用相机");
-            } catch (CameraAccessException | IllegalArgumentException e) {
-                fail("摄像头暂不可用，请关闭其他相机应用后重试");
-            } catch (RuntimeException | LinkageError e) {
-                fail("手部识别模型未能启动，请检查安装包或重新开启镜头");
             }
-        });
-    }
-
-    private static Size chooseSize(Size[] sizes) {
-        if (sizes == null || sizes.length == 0) throw new IllegalArgumentException("缺少 YUV 数据流");
-        Size best = sizes[0];
-        double bestScore = Double.POSITIVE_INFINITY;
-        for (Size s : sizes) {
-            double area = (double) s.getWidth() * s.getHeight();
-            double score = Math.abs(Math.log(area / (640 * 480.)))
-                    + .25 * Math.abs((double) s.getWidth() / s.getHeight() - 4./3);
-            if (score < bestScore) { bestScore = score; best = s; }
-        }
-        return best;
-    }
-
-    private final CameraDevice.StateCallback cameraState = new CameraDevice.StateCallback() {
-        @Override public void onOpened(CameraDevice opened) {
-            awaitingOpen = false;
-            if (closed) { opened.close(); release(); return; }
-            device = opened;
-            try {
-                opened.createCaptureSession(Collections.singletonList(reader.getSurface()), new CameraCaptureSession.StateCallback() {
-                    @Override public void onConfigured(CameraCaptureSession session) {
-                        if (closed) { session.close(); return; }
-                        capture = session;
-                        try {
-                            CaptureRequest.Builder request = opened.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-                            request.addTarget(reader.getSurface());
-                            session.setRepeatingRequest(request.build(), null, io);
-                        } catch (CameraAccessException | IllegalStateException e) { fail("摄像头采集已中断"); }
-                    }
-                    @Override public void onConfigureFailed(CameraCaptureSession session) {
-                        session.close(); fail("此镜头无法提供预览，请选择其他镜头");
-                    }
-                }, io);
-            } catch (CameraAccessException | RuntimeException e) { fail("无法启动所选镜头"); }
-        }
-        @Override public void onDisconnected(CameraDevice d) { unavailable(d, "摄像头已断开"); }
-        @Override public void onError(CameraDevice d, int error) { unavailable(d, "摄像头忙碌或不可用，请重新开启"); }
-    };
-
-    private void unavailable(CameraDevice d, String message) {
-        awaitingOpen = false;
-        d.close();
-        if (closed) release(); else fail(message);
-    }
-
-    private void process(ImageReader source) {
-        if (closed) return;
-        try (Image image = source.acquireLatestImage()) {
-            long now = SystemClock.elapsedRealtime();
-            if (image == null || now - previousTime < 65 || pendingFrame.get()) return;
-            previousTime = now;
-            int rotation = activity.getWindowManager().getDefaultDisplay().getRotation() * 90;
-            int degrees = (sensorAngle + (front ? rotation : -rotation) + 360) % 360;
-            Bitmap upright = convert(image, degrees);
-            // MediaPipe recycles its Bitmap when the MPImage closes. The view
-            // owns a separate mutable frame with room for its landmark overlay.
-            Bitmap preview = upright.copy(Bitmap.Config.ARGB_8888, true);
+            if (closed || SystemClock.elapsedRealtime() - time > VisionPanel.TRACK_TIMEOUT_MS) return;
+            OutputTransform transform = coordinates.getOutputTransform(frame);
+            Bitmap source = frame.toBitmap();
+            int rotation = frame.getImageInfo().getRotationDegrees();
+            Bitmap upright = source;
+            if (rotation != 0) {
+                Matrix rotate = new Matrix();
+                rotate.setRotate(rotation);
+                upright = Bitmap.createBitmap(source, 0, 0, source.getWidth(), source.getHeight(), rotate, false);
+                if (source != upright) source.recycle();
+            }
             VisionMapper.Reading reading = null;
-            // Inference always sees the original hand. Only the front preview is mirrored.
+            float[] points = null;
+            int w = upright.getWidth(), h = upright.getHeight();
             try (MPImage input = new BitmapImageBuilder(upright).build()) {
-                HandLandmarkerResult result = detector.detectForVideo(input, now);
+                lastModelTime = sensorMs;
+                HandLandmarkerResult result = detector.detectForVideo(input, sensorMs);
                 int index = singleRight(result);
                 if (index >= 0) {
                     double[][] xyz = new double[21][3];
@@ -178,18 +192,21 @@ final class TeachingCamera {
                     try {
                         reading = VisionMapper.measure(xyz, opposition);
                         opposition = reading.angles[0];
-                        drawLandmarks(preview, result.landmarks().get(index));
-                    } catch (IllegalArgumentException ignored) { /* Occlusion is a missing observation. */ }
+                        points = new float[42];
+                        for (int i = 0; i < 21; i++) {
+                            NormalizedLandmark p = result.landmarks().get(index).get(i);
+                            points[2*i] = p.x()*w; points[2*i+1] = p.y()*h;
+                        }
+                    } catch (IllegalArgumentException ignored) { /* Treat occlusion as a missing observation. */ }
                 }
-                if (reading == null) opposition = Double.NaN;
             }
+            if (reading == null) opposition = Double.NaN;
             final VisionMapper.Reading sample = reading;
-            pendingFrame.set(true);
-            main.post(() -> {
-                try { if (!closed) output.frame(preview, front, sample, now); }
-                finally { pendingFrame.set(false); }
-            });
-        } catch (RuntimeException | LinkageError e) { if (!closed) fail("画面处理失败，请重新开启镜头"); }
+            final float[] landmarks = points;
+            main.post(() -> { if (!closed) output.reading(sample, landmarks, transform, time); });
+        } catch (RuntimeException | LinkageError e) {
+            main.post(() -> { if (!closed) fail("手部识别未能运行，请重新开启镜头。"); });
+        } finally { frame.close(); }
     }
 
     private static int singleRight(HandLandmarkerResult result) {
@@ -211,73 +228,20 @@ final class TeachingCamera {
         return index;
     }
 
-    private void drawLandmarks(Bitmap frame, List<NormalizedLandmark> points) {
-        Canvas canvas = new Canvas(frame);
-        joint.setColor(Color.rgb(255, 198, 98));
-        joint.setStrokeWidth(2.5f);
-        float w = frame.getWidth(), h = frame.getHeight();
-        for (int i = 1; i < 21; i++) {
-            int parent = i % 4 == 1 ? 0 : i - 1;
-            NormalizedLandmark a = points.get(parent), b = points.get(i);
-            canvas.drawLine(a.x()*w, a.y()*h, b.x()*w, b.y()*h, joint);
-            canvas.drawCircle(b.x()*w, b.y()*h, 2.8f, joint);
-        }
-    }
-
-    private Bitmap convert(Image image, int degrees) {
-        int w = image.getWidth(), h = image.getHeight();
-        Image.Plane[] p = image.getPlanes();
-        for (int i = 0; i < 3; i++) {
-            ByteBuffer buf = p[i].getBuffer();
-            int bytes = buf.remaining();
-            if (planes[i] == null || planes[i].length < bytes) planes[i] = new byte[bytes];
-            buf.get(planes[i], 0, bytes);
-        }
-        if (pixels == null) {
-            pixels = new int[w*h];
-            rgb = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-        }
-        int ys = p[0].getRowStride(), us = p[1].getRowStride(), vs = p[2].getRowStride();
-        int yp = p[0].getPixelStride(), up = p[1].getPixelStride(), vp = p[2].getPixelStride();
-        for (int row = 0; row < h; row++) {
-            int y0 = row*ys, u0 = (row/2)*us, v0 = (row/2)*vs;
-            for (int x = 0; x < w; x++) {
-                int y = Math.max(0, (planes[0][y0+x*yp] & 255)-16)*298;
-                int u = (planes[1][u0+(x/2)*up] & 255)-128, v = (planes[2][v0+(x/2)*vp] & 255)-128;
-                pixels[row*w+x] = Color.rgb(clamp((y+409*v+128)>>8), clamp((y-100*u-208*v+128)>>8),
-                        clamp((y+516*u+128)>>8));
-            }
-        }
-        rgb.setPixels(pixels, 0, w, 0, 0, w, h);
-        boolean sideways = degrees == 90 || degrees == 270;
-        Bitmap out = Bitmap.createBitmap(sideways ? h : w, sideways ? w : h, Bitmap.Config.ARGB_8888);
-        Matrix transform = new Matrix();
-        transform.setRotate(degrees, w/2f, h/2f);
-        transform.postTranslate((out.getWidth()-w)/2f, (out.getHeight()-h)/2f);
-        new Canvas(out).drawBitmap(rgb, transform, null);
-        return out;
-    }
-
-    private static int clamp(int n) { return Math.max(0, Math.min(n, 255)); }
-
     private void fail(String message) {
         if (closed) return;
-        closed = true;
-        release();
-        main.post(() -> output.error(message));
+        stop();
+        output.error(message);
     }
 
     void stop() {
         if (closed) return;
         closed = true;
-        io.post(this::release);
-    }
-
-    private void release() {
-        if (capture != null) { capture.close(); capture = null; }
-        if (device != null) { device.close(); device = null; }
-        if (reader != null) { reader.close(); reader = null; }
-        if (detector != null) { detector.close(); detector = null; }
-        if (!awaitingOpen) thread.quitSafely();
+        displays.unregisterDisplayListener(rotationListener);
+        lifecycle.setCurrentState(Lifecycle.State.DESTROYED);
+        if (analysis != null) analysis.clearAnalyzer();
+        if (provider != null && preview != null && analysis != null) provider.unbind(preview, analysis);
+        worker.execute(() -> { if (detector != null) detector.close(); });
+        worker.shutdown();
     }
 }

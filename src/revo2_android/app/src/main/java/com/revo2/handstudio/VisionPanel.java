@@ -6,7 +6,11 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
-import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import androidx.camera.view.PreviewView;
+import androidx.camera.view.transform.CoordinateTransform;
+import androidx.camera.view.transform.OutputTransform;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.params.StreamConfigurationMap;
@@ -18,7 +22,6 @@ import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
 import android.widget.FrameLayout;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -30,7 +33,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Local camera preview and explicit opt-in to calibrated right-hand following. */
+/** Local camera preview and optional personal calibration and explicit right-hand following. */
 public final class VisionPanel extends LinearLayout {
     public static final int CAMERA_REQUEST = 5731;
 
@@ -60,7 +63,32 @@ public final class VisionPanel extends LinearLayout {
     private final VisionMapper mapper = new VisionMapper();
     private final ArrayDeque<Sample> recent = new ArrayDeque<>();
     private final ArrayList<Lens> lenses = new ArrayList<>();
-    private final ImageView picture;
+    static final long TRACK_TIMEOUT_MS = 350;
+    private final PreviewView picture;
+    private final Landmarks overlay;
+    private final Runnable clearOverlay = () -> clearPoints();
+    private void clearPoints() { overlay.show(null); }
+
+    private static final class Landmarks extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private float[] points;
+        Landmarks(Context context) {
+            super(context);
+            paint.setColor(0xffffc662);
+            paint.setStrokeWidth(context.getResources().getDisplayMetrics().density * 1.6f);
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+        }
+        void show(float[] points) { this.points = points; invalidate(); }
+        @Override protected void onDraw(Canvas canvas) {
+            if (points == null) return;
+            for (int i = 1; i < 21; i++) {
+                int parent = i % 4 == 1 ? 0 : i - 1;
+                float x = points[i*2], y = points[i*2+1];
+                canvas.drawLine(points[parent*2], points[parent*2+1], x, y, paint);
+                canvas.drawCircle(x, y, paint.getStrokeWidth(), paint);
+            }
+        }
+    }
     private final TextView placeholder, status, calibrationHint;
     private final Button lensButton, cameraButton, followButton, calibrationButton;
     private String selectedId;
@@ -87,10 +115,13 @@ public final class VisionPanel extends LinearLayout {
         FrameLayout.LayoutParams guideSize = new FrameLayout.LayoutParams(s.dp(124),s.dp(124),Gravity.CENTER);
         guideSize.bottomMargin=s.dp(32);
         stage.addView(guide,guideSize);
-        picture = new ImageView(activity);
-        picture.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        picture = new PreviewView(activity);
+        picture.setImplementationMode(PreviewView.ImplementationMode.COMPATIBLE);
+        picture.setScaleType(PreviewView.ScaleType.FIT_CENTER);
         picture.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         stage.addView(picture, -1, -1);
+        overlay = new Landmarks(activity);
+        stage.addView(overlay, -1, -1);
         placeholder = s.text("摄像头已关闭", 19, 0xffe8edff, true);
         placeholder.setGravity(Gravity.CENTER);
         FrameLayout.LayoutParams caption=new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM);
@@ -114,15 +145,15 @@ public final class VisionPanel extends LinearLayout {
         status = s.text("开启摄像头后，将右手完整放入画面。图像仅在本机处理。", 14, s.secondary, false);
         s.add(devices, status, 10);
 
+        followButton = s.button("开始跟随", this::toggleFollow);
+        s.add(devices, followButton, 8);
         LinearLayout teaching = s.card();
         s.add(this, teaching, 10);
-        s.add(teaching, s.text("右手校准", 18, s.ink, true), 0);
+        s.add(teaching, s.text("个人校准（可选）", 18, s.ink, true), 0);
         calibrationHint = s.text("", 15, s.secondary, false);
         s.add(teaching, calibrationHint, 5);
         calibrationButton = s.button("", this::calibrate);
         s.add(teaching, calibrationButton, 9);
-        followButton = s.button("开始跟随", this::toggleFollow);
-        s.add(teaching, followButton, 8);
         refreshLenses();
         setControlState();
     }
@@ -140,13 +171,13 @@ public final class VisionPanel extends LinearLayout {
         String[] hints = {"1 / 3　自然张开五指，拇指向外展开。", "2 / 3　握拳，同时弯曲拇指和其余四指。",
                 "3 / 3　保持拇指伸直，向掌心横收。"};
         String[] actions = {"采集张开姿态", "采集握拳姿态", "采集拇指横收"};
-        calibrationHint.setText(mapper.calibrated() ? "三步校准已完成。进入实时控制并启用电机后，可开启跟随。" : hints[step]);
+        calibrationHint.setText(mapper.calibrated() ? "已使用你的三步校准。" : "当前使用默认手型。"+hints[step]);
         calibrationButton.setText(mapper.calibrated() ? "重新校准" : actions[step]);
         calibrationButton.setEnabled(live);
         s.paintButton(calibrationButton, false);
         followButton.setText(following ? "停止跟随" : "开始跟随");
-        followButton.setEnabled(live && mapper.calibrated());
-        s.paintButton(followButton, following || (live && mapper.calibrated()));
+        followButton.setEnabled(live);
+        s.paintButton(followButton, following || (live));
     }
 
     private boolean permitted() {
@@ -238,13 +269,21 @@ public final class VisionPanel extends LinearLayout {
         int epoch = ++generation;
         placeholder.setText("正在开启" + lens.label);
         placeholder.setVisibility(VISIBLE);
-        camera = new TeachingCamera(activity, new TeachingCamera.Output() {
-            @Override public void frame(Bitmap frame, boolean mirror, VisionMapper.Reading reading, long time) {
+        picture.setVisibility(VISIBLE);
+        camera = new TeachingCamera(activity, picture, new TeachingCamera.Output() {
+            @Override public void previewReady() {
+                if (epoch == generation) placeholder.setVisibility(GONE);
+            }
+            @Override public void reading(VisionMapper.Reading reading, float[] points, OutputTransform source, long time) {
                 if (epoch != generation) return;
-                picture.setScaleX(mirror ? -1 : 1);
-                picture.setImageBitmap(frame);
-                picture.setVisibility(VISIBLE);
-                placeholder.setVisibility(GONE);
+                long age = SystemClock.elapsedRealtime() - time;
+                main.removeCallbacks(clearOverlay);
+                OutputTransform target = picture.getOutputTransform();
+                if (points != null && age < TRACK_TIMEOUT_MS && target != null) {
+                    new CoordinateTransform(source, target).mapPoints(points);
+                    overlay.show(points);
+                    main.postDelayed(clearOverlay, TRACK_TIMEOUT_MS - age);
+                } else clearPoints();
                 onReading(reading, time);
             }
             @Override public void error(String message) {
@@ -258,21 +297,22 @@ public final class VisionPanel extends LinearLayout {
         setControlState();
     }
 
-    private void onReading(VisionMapper.Reading reading, long time) {
+    void onReading(VisionMapper.Reading reading, long time) {
         long now = SystemClock.elapsedRealtime();
-        if (time - lastSample > 350) { stable = 0; recent.clear(); }
+        if (time - lastSample > TRACK_TIMEOUT_MS) { stable = 0; recent.clear(); }
         lastSample = time;
-        if (reading == null || now - time > 350) {
+        if (reading == null || now - time >= TRACK_TIMEOUT_MS) {
             stable = 0;
             recent.clear();
-            if (!following) status.setText("等待右手，请让五指和手腕完整入镜。");
+            if (!following) status.setText(reading != null ? "识别结果已过期，正在等待新画面。" :
+                    "等待右手，请让五指和手腕完整入镜。");
             return;
         }
         stable++;
         if (stable < 3) return;
         lastGood = time;
         main.removeCallbacks(lostTrack);
-        if (following) main.postDelayed(lostTrack, Math.max(1, 350 - (now - time)));
+        if (following) main.postDelayed(lostTrack, Math.max(1, TRACK_TIMEOUT_MS - (now - time)));
         if (reading.canCalibrate) {
             recent.addLast(new Sample(time, reading.angles));
             while (recent.size() > 12 || recent.peekFirst().time < time - 600) recent.removeFirst();
@@ -321,13 +361,14 @@ public final class VisionPanel extends LinearLayout {
 
     private void toggleFollow() {
         if (following) { cancelFollow(); return; }
+        if (camera == null) { explain("请先开启摄像头。"); return; }
         if (!listener.canFollow()) { explain("请先在控制页启用电机，并切换到实时控制。"); return; }
-        if (!mapper.calibrated() || stable < 3 || SystemClock.elapsedRealtime() - lastGood > 300) {
-            explain("请先完成校准，并让右手稳定出现在画面中。"); return;
+        if (stable < 3 || SystemClock.elapsedRealtime() - lastGood >= TRACK_TIMEOUT_MS) {
+            explain("还没有稳定识别到右手。请将手掌和手腕完整放入画面，看到「已识别右手」后再点跟随。"); return;
         }
         following = true;
         main.removeCallbacks(lostTrack);
-        main.postDelayed(lostTrack, Math.max(1, 350 - (SystemClock.elapsedRealtime() - lastGood)));
+        main.postDelayed(lostTrack, Math.max(1, TRACK_TIMEOUT_MS - (SystemClock.elapsedRealtime() - lastGood)));
         setControlState();
         status.setText("正在跟随右手");
     }
@@ -351,7 +392,8 @@ public final class VisionPanel extends LinearLayout {
         mapper.reset();
         recent.clear();
         stable = 0; lastGood = 0; lastSample = 0;
-        picture.setImageDrawable(null);
+        main.removeCallbacks(clearOverlay);
+        clearPoints();
         picture.setVisibility(INVISIBLE);
         placeholder.setText("摄像头已关闭");
         placeholder.setVisibility(VISIBLE);

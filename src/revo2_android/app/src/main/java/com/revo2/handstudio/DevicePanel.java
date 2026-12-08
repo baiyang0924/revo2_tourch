@@ -66,6 +66,7 @@ final class DevicePanel {
         status=s.text("",15,s.secondary,false);status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         s.add(view,status,8);
         s.add(view,setup,14);s.add(view,manual,10);
+        AppUpdates.add(activity,view);
         configured=prefs.getBoolean("configured",false);
         if(configured)hint.setText("已载入上次的设备配置。更换机器人时可重新查找。");
         layout();

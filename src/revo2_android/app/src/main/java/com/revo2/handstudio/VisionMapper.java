@@ -122,13 +122,14 @@ final class VisionMapper {
     void reset() { filtered = null; }
 
     float[] map(double[] raw, long ms) {
-        double[] low = anchors[0] != null ? anchors[0] : DEFAULT_OPEN;
+        boolean personal = calibrated();
+        double[] low = personal ? anchors[0] : DEFAULT_OPEN;
         float[] pose = new float[6];
         double dt = Math.max(.001, Math.min(.10, (ms - previousMs) / 1000.));
         for (int i = 0; i < 6; i++) {
             double span = DEFAULT_SPAN[i];
-            if (i == 0 && anchors[2] != null) span = angleDelta(anchors[2][0], low[0]);
-            if (i > 0 && anchors[1] != null) span = anchors[1][i] - low[i];
+            if (i == 0 && personal) span = angleDelta(anchors[2][0], low[0]);
+            if (i > 0 && personal) span = anchors[1][i] - low[i];
             double delta = i == 0 ? angleDelta(raw[i], low[i]) : raw[i] - low[i];
             double target = Math.max(0, Math.min(100, 100 * delta / span));
             if (filtered == null) pose[i] = (float) target;

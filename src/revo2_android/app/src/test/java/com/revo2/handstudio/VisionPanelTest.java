@@ -2,6 +2,11 @@ package com.revo2.handstudio;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.os.Looper;
+import android.os.SystemClock;
+import org.robolectric.util.ReflectionHelpers;
+import java.time.Duration;
+import static org.mockito.Mockito.*;
 import android.content.Context;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
@@ -39,6 +44,59 @@ public class VisionPanelTest {
             }
         }
         return null;
+    }
+
+    private static final double[] OPEN = {35,5,5,5,5,5}, FIST = {40,78,86,86,86,86}, THUMB = {101,5,5,5,5,5};
+
+    private VisionPanel openPanel(Activity a, VisionPanel.Listener listener) {
+        VisionPanel panel = new VisionPanel(a,listener);
+        a.setContentView(panel);
+        ReflectionHelpers.setField(panel, "camera", mock(TeachingCamera.class));
+        ReflectionHelpers.callInstanceMethod(panel, "setControlState");
+        return panel;
+    }
+
+    private void samples(VisionPanel panel, double[] angles) {
+        for(int i=0;i<6;i++) {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(20));
+            panel.onReading(new VisionMapper.Reading(angles,true), SystemClock.elapsedRealtime());
+        }
+    }
+
+    @Test public void followsWithDefaultsAndHoldsWhenFramesExpire() {
+        Activity a = Robolectric.buildActivity(Activity.class).setup().get();
+        VisionPanel.Listener listener = mock(VisionPanel.Listener.class);
+        when(listener.canFollow()).thenReturn(true);
+        VisionPanel panel = openPanel(a,listener);
+        assertTrue(button(panel,"开始跟随").isEnabled());
+        samples(panel,OPEN);
+        button(panel,"开始跟随").performClick();
+        samples(panel,FIST);
+        verify(listener,atLeastOnce()).onPose(any(float[].class),eq(true));
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(VisionPanel.TRACK_TIMEOUT_MS+10));
+        verify(listener).onHold();
+        assertNotNull(button(panel,"开始跟随"));
+        panel.stop();
+    }
+
+    @Test public void savedCalibrationSurvivesReopeningAndMissingTrackingHasItsOwnMessage() {
+        Activity a = Robolectric.buildActivity(Activity.class).setup().get();
+        VisionPanel.Listener listener = mock(VisionPanel.Listener.class);
+        when(listener.canFollow()).thenReturn(true);
+        VisionPanel panel = openPanel(a,listener);
+        samples(panel,OPEN);button(panel,"采集张开姿态").performClick();
+        samples(panel,FIST);button(panel,"采集握拳姿态").performClick();
+        samples(panel,THUMB);button(panel,"采集拇指横收").performClick();
+        assertNotNull(button(panel,"重新校准"));
+        panel.stop();
+        panel = openPanel(a,listener);
+        assertNotNull(button(panel,"重新校准"));
+        button(panel,"开始跟随").performClick();
+        String tip = org.robolectric.shadows.ShadowToast.getTextOfLatestToast();
+        assertTrue(tip.contains("稳定识别到右手"));
+        samples(panel,OPEN);button(panel,"开始跟随").performClick();
+        assertNotNull(button(panel,"停止跟随"));
+        panel.stop();
     }
 
     @Test public void pickerContainsOnlyAvailableLensesAndSelectionDoesNotStartCapture() {
