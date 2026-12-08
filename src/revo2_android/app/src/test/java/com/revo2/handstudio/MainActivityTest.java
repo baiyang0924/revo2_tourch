@@ -88,6 +88,63 @@ public class MainActivityTest {
         verify(connection, never()).arm();
     }
 
+    @Test public void completedDownloadContinuesToInstallerAfterSourcePermission() throws Exception {
+        // Robolectric creates a new filesDir per test while FileProvider caches the previous root.
+        java.util.Map<?,?> roots=org.robolectric.util.ReflectionHelpers.getStaticField(androidx.core.content.FileProvider.class,"sCache");
+        roots.clear();
+        org.robolectric.util.ReflectionHelpers.setStaticField(AppUpdates.class,"instance",null);
+        android.content.pm.PackageManager pm=app.getPackageManager();
+        org.robolectric.shadows.ShadowPackageManager fake=Shadows.shadowOf(pm);
+        int flags=android.content.pm.PackageManager.GET_PROVIDERS | android.content.pm.PackageManager.GET_META_DATA
+                | android.content.pm.PackageManager.GET_ACTIVITIES | android.content.pm.PackageManager.GET_PERMISSIONS;
+        android.content.pm.PackageInfo current=pm.getPackageInfo(app.getPackageName(),flags);
+        current.signingInfo=new android.content.pm.SigningInfo();
+        Shadows.shadowOf(current.signingInfo).setSignatures(new android.content.pm.Signature[]{
+                new android.content.pm.Signature("0123")});
+        fake.installPackage(current);
+        java.io.File dir=new java.io.File(app.getFilesDir(),"updates");
+        dir.mkdirs();
+        java.io.File tmp=new java.io.File(dir,"fixture");
+        java.nio.file.Files.write(tmp.toPath(),new byte[]{1,2,3});
+        String digest=UpdateSource.digest(tmp);
+        java.io.File part=new java.io.File(dir,digest+".part");
+        java.nio.file.Files.move(tmp.toPath(),part.toPath());
+        java.io.File apk=new java.io.File(dir,digest+".apk");
+        android.content.pm.PackageInfo archive=new android.content.pm.PackageInfo();
+        archive.packageName=app.getPackageName(); archive.versionName="2.0.0"; archive.versionCode=100;
+        archive.signingInfo=current.signingInfo;
+        fake.setPackageArchiveInfo(apk.getAbsolutePath(),archive);
+        fake.setCanRequestPackageInstalls(false);
+        String manifest=new org.json.JSONObject().put("package",archive.packageName)
+                .put("version",archive.versionName).put("versionCode",100).put("size",3).put("sha256",digest).toString();
+        app.getSharedPreferences("app_updates",0).edit().putString("release",manifest).commit();
+        require(root,"连接机器人").performClick();
+        require(root,"继续下载并更新").performClick();
+        long deadline=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+        AlertDialog prompt;
+        do {
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            prompt=ShadowAlertDialog.getLatestAlertDialog();
+            if(prompt!=null && prompt.isShowing()) break;
+            Thread.sleep(10);
+        } while(System.nanoTime()<deadline);
+        assertNotNull("Expected permission prompt after download and signature verification",prompt);
+        assertTrue(apk.isFile());
+        prompt.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        org.robolectric.shadows.ShadowActivity.IntentForResult visit=Shadows.shadowOf(app).getNextStartedActivityForResult();
+        assertNotNull("Settings activity was launched",visit);
+        assertEquals(AppUpdates.INSTALL_PERMISSION,visit.requestCode);
+        android.content.Intent settings=visit.intent;
+        assertEquals(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,settings.getAction());
+        fake.setCanRequestPackageInstalls(true);
+        app.onActivityResult(AppUpdates.INSTALL_PERMISSION,android.app.Activity.RESULT_CANCELED,null);
+        android.content.Intent installer=Shadows.shadowOf(app).getNextStartedActivity();
+        assertNotNull(installer);
+        assertEquals("content",installer.getData().getScheme());
+        assertEquals("application/vnd.android.package-archive",installer.getType());
+    }
+
     @Test public void importingAProfileFillsTheLoginAndWaitsForCredentials() throws Exception {
         require(root,"连接机器人").performClick();
         java.io.File file = new java.io.File(app.getCacheDir(),"sample.revo");

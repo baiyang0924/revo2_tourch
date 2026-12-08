@@ -14,7 +14,11 @@
 
 ## 检查更新
 
-在手机「设备 → 应用更新」点「检查更新」。有新版本时点「下载更新」，浏览器会下载此仓库发布的签名 APK，点开即可覆盖安装。使用 1.1.0 或更早版本时，先用手机浏览器从 [GitHub Releases](https://github.com/baiyang0924/revo2_tourch/releases) 下载一次新版。检查与下载更新时，手机需要能够访问 GitHub。
+在「设备 → 应用更新」点「检查更新」，有新版时点「下载并更新」。App 优先通过下载镜像读取版本和下载安装包，可查看进度、暂停和继续下载。连接中断时会尝试下一条线路。机器人 Wi-Fi 没有互联网时，可切换到能上网的 Wi-Fi 或移动网络。
+
+下载完成后，App 会检查文件大小、SHA-256、包名、版本及签名，再打开安卓安装确认页。首次更新如果系统要求授权，点「去设置」，允许灵巧手工作台安装应用，返回后继续安装。已下载的安装包会保留，下次可直接点「安装更新」。
+
+1.2.1 或更早版本需要先覆盖安装一次具备应用内更新功能的版本。[1.3.0 镜像下载](https://ghfast.top/https://github.com/baiyang0924/revo2_tourch/releases/download/android-v1.3.0/Revo2-HandStudio-1.3.0.apk) · [GitHub Releases](https://github.com/baiyang0924/revo2_tourch/releases)
 
 ## 控制与手势
 
@@ -46,7 +50,7 @@
 
 ## 发布安卓更新
 
-测试通过、发布版完成签名并推送源码后，在本目录执行以下命令。将路径替换为本次构建产物、UTF-8 版本说明和本机的 Android Build Tools 目录。脚本核验包名、版本、签名、源码提交及上传文件摘要。
+测试通过、发布版完成签名并推送源码后，在本目录执行以下命令。将路径替换为本次构建产物、UTF-8 版本说明和本机的 Android Build Tools 目录。脚本核验包名、版本、签名、源码提交及上传文件摘要。Release 正式发布并验证附件后，脚本会更新 `android-updates` 分支的 `latest.json`，供手机的镜像线路读取。
 
 ```powershell
 py tools/publish_release.py --apk app/build/outputs/apk/release/app-release.apk --notes release-notes.txt --build-tools "$env:ANDROID_HOME/build-tools/34.0.0"

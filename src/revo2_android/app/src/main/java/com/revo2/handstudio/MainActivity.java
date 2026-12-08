@@ -426,9 +426,11 @@ public final class MainActivity extends Activity implements HandConnection.Liste
                 .setOnCancelListener(d->decision.answer(false)).show();
     }
 
+    boolean canShowUpdateInstaller(){return interactive && tab==3 && !isFinishing() && !isDestroyed();}
+
     @Override protected void onStart(){super.onStart();foreground=true;}
     @Override protected void onResume(){
-        super.onResume();interactive=true;lastUiTick=SystemClock.elapsedRealtime();main.post(tick);
+        super.onResume();interactive=true;AppUpdates.resumed(this);lastUiTick=SystemClock.elapsedRealtime();main.post(tick);
     }
     @Override protected void onPause(){
         interactive=false;main.removeCallbacks(tick);
@@ -459,6 +461,7 @@ public final class MainActivity extends Activity implements HandConnection.Liste
     }
     @Override protected void onActivityResult(int code,int result,Intent data){
         super.onActivityResult(code,result,data);
+        if(code==AppUpdates.INSTALL_PERMISSION)AppUpdates.permissionReturned(this);
         if(code==DevicePanel.PICK_KEY && result==RESULT_OK && data!=null && device!=null)device.readKey(data.getData());
         if(code==DevicePanel.PICK_PROFILE && result==RESULT_OK && data!=null && device!=null)device.readProfile(data.getData());
     }

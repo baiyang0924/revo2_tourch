@@ -1,5 +1,6 @@
 """Publish and verify the signed Android build for the current source commit."""
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -16,6 +17,43 @@ APP = Path(__file__).resolve().parents[1]
 
 def run(*args):
     return subprocess.check_output(args, cwd=APP, encoding="utf-8", errors="replace").strip()
+
+
+def github(path, method="GET", data=None, allow_missing=False):
+    args = ["gh", "api", "repos/" + REPO + "/" + path, "--method", method]
+    if data is not None:
+        args += ["--input", "-"]
+    result = subprocess.run(args, cwd=APP, input=json.dumps(data) if data is not None else None,
+                            capture_output=True, encoding="utf-8", errors="replace")
+    if result.returncode:
+        if allow_missing and "HTTP 404" in result.stderr:
+            return None
+        raise SystemExit(result.stderr.strip())
+    return json.loads(result.stdout)
+
+
+def publish_channel(commit, version, code, size, digest):
+    branch = "android-updates"
+    info = {"package": "com.revo2.handstudio", "version": version, "versionCode": int(code),
+            "size": size, "sha256": digest.removeprefix("sha256:")}
+    if github("git/ref/heads/" + branch, allow_missing=True) is None:
+        github("git/refs", "POST", {"ref": "refs/heads/" + branch, "sha": commit})
+    path = "contents/latest.json"
+    current = github(path + "?ref=" + branch, allow_missing=True)
+    content = json.dumps(info, indent=2) + "\n"
+    change = {"branch": branch, "message": "Publish Android update " + version,
+              "content": base64.b64encode(content.encode()).decode("ascii")}
+    if current is not None:
+        previous = json.loads(base64.b64decode(current["content"]))
+        if previous == info:
+            return
+        if previous["versionCode"] >= int(code):
+            raise SystemExit("The update channel already serves this code or a newer release.")
+        change["sha"] = current["sha"]
+    github(path, "PUT", change)
+    live = github(path + "?ref=" + branch)
+    if json.loads(base64.b64decode(live["content"])) != info:
+        raise SystemExit("Published update manifest did not match the signed build.")
 
 
 def main():
@@ -69,6 +107,7 @@ def main():
             raise SystemExit("Published tag or release state did not match.")
         for item in public["assets"]:
             if item["name"] == name and item["state"] == "uploaded" and item.get("digest") == digest:
+                publish_channel(commit, version, code, apk.stat().st_size, digest)
                 print(item["browser_download_url"], digest, sep="\n")
                 return
         raise SystemExit("Published APK verification failed.")
