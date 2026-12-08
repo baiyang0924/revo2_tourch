@@ -64,23 +64,49 @@ public final class VisionPanel extends LinearLayout {
     private final ArrayDeque<Sample> recent = new ArrayDeque<>();
     private final ArrayList<Lens> lenses = new ArrayList<>();
     static final long TRACK_TIMEOUT_MS = 350;
+    private static final long CONFIRM_WINDOW_MS = 600;
+    static final long OUTLINE_HOLD_MS = 750;
+    static final long FOLLOW_WAIT_MS = 5000;
+    private enum Mode { PREVIEW, WAITING, FOLLOWING }
     private final PreviewView picture;
     private final Landmarks overlay;
-    private final Runnable clearOverlay = () -> clearPoints();
-    private void clearPoints() { overlay.show(null); }
+    private final Runnable clearOverlay, fadeOverlay;
+
+    void updateOverlay(float[] points, long time) {
+        long age = SystemClock.elapsedRealtime() - time;
+        if (points == null || time < overlay.measuredAt || age < 0 || age >= OUTLINE_HOLD_MS) return;
+        overlay.show(points, time);
+        main.removeCallbacks(fadeOverlay);
+        if (age < TRACK_TIMEOUT_MS) main.postDelayed(fadeOverlay, TRACK_TIMEOUT_MS - age);
+        main.removeCallbacks(clearOverlay);
+        main.postDelayed(clearOverlay, OUTLINE_HOLD_MS - age);
+    }
 
     private static final class Landmarks extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private float[] points;
+        private long measuredAt;
         Landmarks(Context context) {
             super(context);
             paint.setColor(0xffffc662);
             paint.setStrokeWidth(context.getResources().getDisplayMetrics().density * 1.6f);
             setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         }
-        void show(float[] points) { this.points = points; invalidate(); }
+        void show(float[] points, long time) {
+            this.points = points;
+            measuredAt = time;
+            invalidate();
+        }
         @Override protected void onDraw(Canvas canvas) {
             if (points == null) return;
+            long age = SystemClock.elapsedRealtime() - measuredAt;
+            if (age >= OUTLINE_HOLD_MS) return;
+            if (age < TRACK_TIMEOUT_MS) {
+                paint.setAlpha(255);
+            } else {
+                paint.setAlpha((int)(255 * (OUTLINE_HOLD_MS-age) / (OUTLINE_HOLD_MS-TRACK_TIMEOUT_MS)));
+                postInvalidateOnAnimation();
+            }
             for (int i = 1; i < 21; i++) {
                 int parent = i % 4 == 1 ? 0 : i - 1;
                 float x = points[i*2], y = points[i*2+1];
@@ -93,9 +119,9 @@ public final class VisionPanel extends LinearLayout {
     private final Button lensButton, cameraButton, followButton, calibrationButton;
     private String selectedId;
     private TeachingCamera camera;
-    private boolean following;
-    private int generation, stable;
-    private long lastGood, lastSample;
+    private Mode mode = Mode.PREVIEW;
+    private int generation, validFrames;
+    private long lastGood = -1, lastSample = -1, requestedAt, waitUntil;
 
     public VisionPanel(Activity activity, Listener listener) {
         super(activity);
@@ -121,6 +147,8 @@ public final class VisionPanel extends LinearLayout {
         picture.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         stage.addView(picture, -1, -1);
         overlay = new Landmarks(activity);
+        clearOverlay = () -> overlay.show(null, 0);
+        fadeOverlay = overlay::invalidate;
         stage.addView(overlay, -1, -1);
         placeholder = s.text("摄像头已关闭", 19, 0xffe8edff, true);
         placeholder.setGravity(Gravity.CENTER);
@@ -175,9 +203,9 @@ public final class VisionPanel extends LinearLayout {
         calibrationButton.setText(mapper.calibrated() ? "重新校准" : actions[step]);
         calibrationButton.setEnabled(live);
         s.paintButton(calibrationButton, false);
-        followButton.setText(following ? "停止跟随" : "开始跟随");
+        followButton.setText(mode == Mode.FOLLOWING ? "停止跟随" : mode == Mode.WAITING ? "取消等待" : "开始跟随");
         followButton.setEnabled(live);
-        s.paintButton(followButton, following || (live));
+        s.paintButton(followButton, live);
     }
 
     private boolean permitted() {
@@ -272,19 +300,19 @@ public final class VisionPanel extends LinearLayout {
         picture.setVisibility(VISIBLE);
         camera = new TeachingCamera(activity, picture, new TeachingCamera.Output() {
             @Override public void previewReady() {
-                if (epoch == generation) placeholder.setVisibility(GONE);
+                if (epoch == generation) {
+                    placeholder.setVisibility(GONE);
+                    if (validFrames == 0 && mode == Mode.PREVIEW) status.setText("摄像头已开启，等待右手入镜。");
+                }
             }
             @Override public void reading(VisionMapper.Reading reading, float[] points, OutputTransform source, long time) {
                 if (epoch != generation) return;
-                long age = SystemClock.elapsedRealtime() - time;
-                main.removeCallbacks(clearOverlay);
                 OutputTransform target = picture.getOutputTransform();
-                if (points != null && age < TRACK_TIMEOUT_MS && target != null) {
+                if (points != null && target != null) {
                     new CoordinateTransform(source, target).mapPoints(points);
-                    overlay.show(points);
-                    main.postDelayed(clearOverlay, TRACK_TIMEOUT_MS - age);
-                } else clearPoints();
-                onReading(reading, time);
+                    updateOverlay(points, time);
+                }
+                onReading(reading, time, points != null);
             }
             @Override public void error(String message) {
                 if (epoch != generation) return;
@@ -297,38 +325,61 @@ public final class VisionPanel extends LinearLayout {
         setControlState();
     }
 
-    void onReading(VisionMapper.Reading reading, long time) {
+    // A press and a camera callback both reconcile deadlines before using this state.
+    // This also handles a delayed main thread receiving a frame before its timeout callback.
+    private void expire(long now) {
+        if (mode == Mode.WAITING && now >= waitUntil) {
+            cancelFollow();
+            status.setText("等待已结束。右手入镜后可再次点开始跟随。");
+        }
+        if (validFrames == 0 || now - lastGood < TRACK_TIMEOUT_MS) return;
+        validFrames = 0;
+        recent.clear();
+        if (mode == Mode.FOLLOWING) {
+            cancelFollow();
+            status.setText("右手追踪中断，已保持当前目标。重新识别后可再次开始跟随。");
+        } else if (mode == Mode.WAITING) {
+            status.setText("正在等待新的右手姿态，识别恢复后开始跟随。");
+        } else {
+            status.setText("等待右手，请让手掌和手腕完整入镜。");
+        }
+    }
+
+    private final Runnable checkDeadline = () -> expire(SystemClock.elapsedRealtime());
+    private final Runnable endWait = () -> expire(SystemClock.elapsedRealtime());
+
+    void onReading(VisionMapper.Reading reading, long time, boolean visibleHand) {
+        if (camera == null) return;
         long now = SystemClock.elapsedRealtime();
-        if (time - lastSample > TRACK_TIMEOUT_MS) { stable = 0; recent.clear(); }
+        expire(now);
+        if (time <= lastSample || time > now) return;
         lastSample = time;
+        if (mode != Mode.PREVIEW && !listener.canFollow()) cancelFollow();
         if (reading == null || now - time >= TRACK_TIMEOUT_MS) {
-            stable = 0;
+            if (mode == Mode.PREVIEW && validFrames == 0 && visibleHand)
+                status.setText(reading == null ? "正在确认关节姿态，请让手掌和手腕完整入镜。" : "姿态数据延迟，正在等待新画面。");
+            else if (mode == Mode.PREVIEW && validFrames == 0 && lastGood < 0)
+                status.setText("等待右手，请让手掌和手腕完整入镜。");
             recent.clear();
-            if (!following) status.setText(reading != null ? "识别结果已过期，正在等待新画面。" :
-                    "等待右手，请让五指和手腕完整入镜。");
             return;
         }
-        stable++;
-        if (stable < 3) return;
+        validFrames = lastGood >= 0 && time-lastGood < CONFIRM_WINDOW_MS ? 2 : 1;
         lastGood = time;
-        main.removeCallbacks(lostTrack);
-        if (following) main.postDelayed(lostTrack, Math.max(1, TRACK_TIMEOUT_MS - (now - time)));
+        main.removeCallbacks(checkDeadline);
+        main.postDelayed(checkDeadline, TRACK_TIMEOUT_MS - (now - time));
+        if (validFrames < 2) {
+            if (mode == Mode.PREVIEW) status.setText("正在确认右手…");
+            return;
+        }
         if (reading.canCalibrate) {
             recent.addLast(new Sample(time, reading.angles));
             while (recent.size() > 12 || recent.peekFirst().time < time - 600) recent.removeFirst();
         } else recent.clear();
-        if (following && !listener.canFollow()) cancelFollow();
-        status.setText(following ? "正在跟随右手" : "已识别右手 · 预览中");
+        if (mode == Mode.WAITING && time >= requestedAt) beginFollow();
+        boolean following = mode == Mode.FOLLOWING;
+        String message = following ? "正在跟随右手" : "已识别右手 · 预览中";
+        if (mode != Mode.WAITING && !message.contentEquals(status.getText())) status.setText(message);
         listener.onPose(mapper.map(reading.angles, time), following);
-    }
-
-    private final Runnable lostTrack = this::holdOnTrackLoss;
-
-    private void holdOnTrackLoss() {
-        if (following) {
-            cancelFollow();
-            status.setText("右手追踪中断，已保持当前目标。重新识别后可再次开始跟随。");
-        }
     }
 
     private void calibrate() {
@@ -360,26 +411,35 @@ public final class VisionPanel extends LinearLayout {
     }
 
     private void toggleFollow() {
-        if (following) { cancelFollow(); return; }
+        if (mode != Mode.PREVIEW) { cancelFollow(); return; }
         if (camera == null) { explain("请先开启摄像头。"); return; }
         if (!listener.canFollow()) { explain("请先在控制页启用电机，并切换到实时控制。"); return; }
-        if (stable < 3 || SystemClock.elapsedRealtime() - lastGood >= TRACK_TIMEOUT_MS) {
-            explain("还没有稳定识别到右手。请将手掌和手腕完整放入画面，看到「已识别右手」后再点跟随。"); return;
-        }
-        following = true;
-        main.removeCallbacks(lostTrack);
-        main.postDelayed(lostTrack, Math.max(1, TRACK_TIMEOUT_MS - (SystemClock.elapsedRealtime() - lastGood)));
+        long now = SystemClock.elapsedRealtime();
+        expire(now);
+        mode = Mode.WAITING;
+        requestedAt = now;
+        waitUntil = now + FOLLOW_WAIT_MS;
+        main.postDelayed(endWait, FOLLOW_WAIT_MS);
+        setControlState();
+        status.setText(validFrames >= 2 ? "已识别右手，收到下一帧姿态后开始跟随。" :
+                "等待右手入镜，5 秒内识别到后开始跟随。");
+    }
+
+    private void beginFollow() {
+        main.removeCallbacks(endWait);
+        mode = Mode.FOLLOWING;
         setControlState();
         status.setText("正在跟随右手");
     }
 
     public void cancelFollow() {
-        main.removeCallbacks(lostTrack);
-        if (!following) return;
-        following = false;
+        if (mode == Mode.PREVIEW) return;
+        boolean wasFollowing = mode == Mode.FOLLOWING;
+        mode = Mode.PREVIEW;
+        main.removeCallbacks(endWait);
         setControlState();
-        status.setText("已停止跟随");
-        listener.onHold();
+        status.setText(wasFollowing ? "已停止跟随" : "已取消等待");
+        if (wasFollowing) listener.onHold();
     }
 
     public boolean isCameraOpen() { return camera != null; }
@@ -391,9 +451,11 @@ public final class VisionPanel extends LinearLayout {
         if (wasOpen) { camera.stop(); camera = null; }
         mapper.reset();
         recent.clear();
-        stable = 0; lastGood = 0; lastSample = 0;
+        validFrames = 0; lastGood = -1; lastSample = -1;
+        main.removeCallbacks(checkDeadline);
+        main.removeCallbacks(fadeOverlay);
         main.removeCallbacks(clearOverlay);
-        clearPoints();
+        clearOverlay.run();
         picture.setVisibility(INVISIBLE);
         placeholder.setText("摄像头已关闭");
         placeholder.setVisibility(VISIBLE);

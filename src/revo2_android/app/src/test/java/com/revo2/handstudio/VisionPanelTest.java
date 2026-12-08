@@ -59,7 +59,7 @@ public class VisionPanelTest {
     private void samples(VisionPanel panel, double[] angles) {
         for(int i=0;i<6;i++) {
             shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(20));
-            panel.onReading(new VisionMapper.Reading(angles,true), SystemClock.elapsedRealtime());
+            panel.onReading(new VisionMapper.Reading(angles,true), SystemClock.elapsedRealtime(),true);
         }
     }
 
@@ -92,11 +92,120 @@ public class VisionPanelTest {
         panel = openPanel(a,listener);
         assertNotNull(button(panel,"重新校准"));
         button(panel,"开始跟随").performClick();
-        String tip = org.robolectric.shadows.ShadowToast.getTextOfLatestToast();
-        assertTrue(tip.contains("稳定识别到右手"));
-        samples(panel,OPEN);button(panel,"开始跟随").performClick();
+        assertNotNull(button(panel,"取消等待"));
+        samples(panel,OPEN);
         assertNotNull(button(panel,"停止跟随"));
         panel.stop();
+    }
+
+    private String status(VisionPanel panel) {
+        android.widget.TextView label = ReflectionHelpers.getField(panel, "status");
+        return label.getText().toString();
+    }
+
+    @Test public void readySurvivesAnIsolatedMissAndStartsOnTheNextFreshPose() {
+        Activity a = Robolectric.buildActivity(Activity.class).setup().get();
+        VisionPanel.Listener listener = mock(VisionPanel.Listener.class);
+        when(listener.canFollow()).thenReturn(true);
+        VisionPanel panel = openPanel(a,listener);
+        samples(panel, OPEN);
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(35));
+        panel.onReading(null, SystemClock.elapsedRealtime(),false);
+        assertTrue(status(panel).contains("已识别右手"));
+        button(panel,"开始跟随").performClick();
+        assertNotNull(button(panel,"取消等待"));
+        verify(listener,never()).onPose(any(float[].class),eq(true));
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(35));
+        panel.onReading(new VisionMapper.Reading(FIST,true),SystemClock.elapsedRealtime(),true);
+        verify(listener,times(1)).onPose(any(float[].class),eq(true));
+        panel.stop();
+    }
+
+    @Test public void silenceExpiresThePreviewAndOneTapWaitsForFreshTracking() {
+        Activity a = Robolectric.buildActivity(Activity.class).setup().get();
+        VisionPanel.Listener listener = mock(VisionPanel.Listener.class);
+        when(listener.canFollow()).thenReturn(true);
+        VisionPanel panel = openPanel(a,listener);
+        samples(panel, OPEN);
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(VisionPanel.TRACK_TIMEOUT_MS+1));
+        assertFalse(status(panel).contains("已识别右手"));
+        button(panel,"开始跟随").performClick();
+        assertNotNull(button(panel,"取消等待"));
+        verify(listener,never()).onPose(any(float[].class),eq(true));
+        samples(panel,OPEN);
+        assertNotNull(button(panel,"停止跟随"));
+        verify(listener,atLeastOnce()).onPose(any(float[].class),eq(true));
+        panel.stop();
+    }
+
+    @Test public void waitingCanBeCancelledAndCannotStartAfterItsDeadlineOrDisarm() {
+        Activity a = Robolectric.buildActivity(Activity.class).setup().get();
+        VisionPanel.Listener listener = mock(VisionPanel.Listener.class);
+        when(listener.canFollow()).thenReturn(true);
+        VisionPanel panel = openPanel(a,listener);
+        button(panel,"开始跟随").performClick();
+        button(panel,"取消等待").performClick();
+        samples(panel, OPEN);
+        button(panel,"开始跟随").performClick();
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(VisionPanel.FOLLOW_WAIT_MS+1));
+        assertNotNull(button(panel,"开始跟随"));
+        samples(panel, OPEN);
+        button(panel,"开始跟随").performClick();
+        when(listener.canFollow()).thenReturn(false);
+        samples(panel, FIST);
+        assertNotNull(button(panel,"开始跟随"));
+        verify(listener,never()).onPose(any(float[].class),eq(true));
+        verify(listener,never()).onHold();
+        panel.stop();
+    }
+
+    @Test public void aPressNearExpiryUsesOnlyANewCaptureAndNeverAutomaticallyRestartsAfterLoss() {
+        Activity a = Robolectric.buildActivity(Activity.class).setup().get();
+        VisionPanel.Listener listener = mock(VisionPanel.Listener.class);
+        when(listener.canFollow()).thenReturn(true);
+        VisionPanel panel = openPanel(a,listener);
+        samples(panel, OPEN);
+        long last = SystemClock.elapsedRealtime();
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(320));
+        button(panel,"开始跟随").performClick();
+        panel.onReading(new VisionMapper.Reading(FIST,true),last+10,true);
+        verify(listener,never()).onPose(any(float[].class),eq(true));
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(80));
+        assertFalse(status(panel).contains("已识别右手"));
+        samples(panel, FIST);
+        assertNotNull(button(panel,"停止跟随"));
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(VisionPanel.TRACK_TIMEOUT_MS+1));
+        verify(listener).onHold();
+        clearInvocations(listener);
+        samples(panel, OPEN);
+        assertNotNull(button(panel,"开始跟随"));
+        verify(listener,never()).onPose(any(float[].class),eq(true));
+        panel.stop();
+    }
+
+    @Test public void theOutlineBridgesDroppedFramesAndExpiresIndependentlyOfMotorCommands() {
+        Activity a = Robolectric.buildActivity(Activity.class).setup().get();
+        VisionPanel.Listener listener = mock(VisionPanel.Listener.class);
+        when(listener.canFollow()).thenReturn(true);
+        VisionPanel panel = openPanel(a,listener);
+        samples(panel,OPEN);
+        button(panel,"开始跟随").performClick();
+        samples(panel,FIST);
+        long now = SystemClock.elapsedRealtime();
+        float[] points = new float[42];
+        Object overlay = ReflectionHelpers.getField(panel, "overlay");
+        panel.updateOverlay(points,now);
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(80));
+        panel.updateOverlay(null,now+80);
+        panel.onReading(null,now+80,false);
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(VisionPanel.TRACK_TIMEOUT_MS));
+        assertSame(points,ReflectionHelpers.getField(overlay,"points"));
+        verify(listener).onHold();
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(VisionPanel.OUTLINE_HOLD_MS));
+        assertNull(ReflectionHelpers.getField(overlay,"points"));
+        panel.updateOverlay(points,SystemClock.elapsedRealtime());
+        panel.stop();
+        assertNull(ReflectionHelpers.getField(overlay,"points"));
     }
 
     @Test public void pickerContainsOnlyAvailableLensesAndSelectionDoesNotStartCapture() {

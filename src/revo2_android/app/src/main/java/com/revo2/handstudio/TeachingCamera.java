@@ -33,7 +33,6 @@ import androidx.lifecycle.LifecycleRegistry;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.mediapipe.framework.image.BitmapImageBuilder;
 import com.google.mediapipe.framework.image.MPImage;
-import com.google.mediapipe.tasks.components.containers.Category;
 import com.google.mediapipe.tasks.components.containers.Landmark;
 import com.google.mediapipe.tasks.components.containers.NormalizedLandmark;
 import com.google.mediapipe.tasks.core.BaseOptions;
@@ -80,7 +79,9 @@ final class TeachingCamera implements LifecycleOwner {
     private volatile boolean closed;
     // Detector, timing and thumb history belong exclusively to the analysis thread.
     private HandLandmarker detector;
+    private final RightHandTracker tracker = new RightHandTracker();
     private double opposition = Double.NaN;
+    private long lastMeasurement = -1;
     private long clockOffset = Long.MAX_VALUE;
     private long lastModelTime = -1;
 
@@ -157,7 +158,7 @@ final class TeachingCamera implements LifecycleOwner {
             long sensorMs = frame.getImageInfo().getTimestamp() / 1_000_000;
             // Some Camera2 devices use a different monotonic origin. Preserve elapsed frame age.
             clockOffset = Math.min(clockOffset, now - sensorMs);
-            long time = sensorUsesElapsedTime ? sensorMs : sensorMs + clockOffset;
+            long time = Math.min(now, sensorUsesElapsedTime ? sensorMs : sensorMs + clockOffset);
             if (now - time > VisionPanel.TRACK_TIMEOUT_MS || sensorMs <= lastModelTime) return;
             if (detector == null) {
                 BaseOptions base = BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build();
@@ -181,51 +182,37 @@ final class TeachingCamera implements LifecycleOwner {
             try (MPImage input = new BitmapImageBuilder(upright).build()) {
                 lastModelTime = sensorMs;
                 HandLandmarkerResult result = detector.detectForVideo(input, sensorMs);
-                int index = singleRight(result);
+                int index = tracker.select(result.handedness(), result.landmarks(), time);
                 if (index >= 0) {
-                    double[][] xyz = new double[21][3];
-                    List<Landmark> world = result.worldLandmarks().get(index);
-                    for (int i = 0; i < xyz.length; i++) {
-                        Landmark p = world.get(i);
-                        xyz[i][0] = p.x(); xyz[i][1] = p.y(); xyz[i][2] = p.z();
+                    List<NormalizedLandmark> imagePoints = result.landmarks().get(index);
+                    points = new float[42];
+                    for (int i = 0; i < 21; i++) {
+                        NormalizedLandmark point = imagePoints.get(i);
+                        points[2*i] = point.x()*w;
+                        points[2*i+1] = point.y()*h;
                     }
-                    try {
-                        reading = VisionMapper.measure(xyz, opposition);
-                        opposition = reading.angles[0];
-                        points = new float[42];
-                        for (int i = 0; i < 21; i++) {
-                            NormalizedLandmark p = result.landmarks().get(index).get(i);
-                            points[2*i] = p.x()*w; points[2*i+1] = p.y()*h;
+                    if (index < result.worldLandmarks().size() && result.worldLandmarks().get(index).size() == 21) {
+                        double[][] xyz = new double[21][3];
+                        List<Landmark> world = result.worldLandmarks().get(index);
+                        for (int i = 0; i < xyz.length; i++) {
+                            Landmark point = world.get(i);
+                            xyz[i][0] = point.x(); xyz[i][1] = point.y(); xyz[i][2] = point.z();
                         }
-                    } catch (IllegalArgumentException ignored) { /* Treat occlusion as a missing observation. */ }
+                        if (time - lastMeasurement >= VisionPanel.TRACK_TIMEOUT_MS) opposition = Double.NaN;
+                        try {
+                            reading = VisionMapper.measure(xyz, opposition);
+                            opposition = reading.angles[0];
+                            lastMeasurement = time;
+                        } catch (IllegalArgumentException ignored) { /* Still display the visible 2D landmarks. */ }
+                    }
                 }
             }
-            if (reading == null) opposition = Double.NaN;
             final VisionMapper.Reading sample = reading;
             final float[] landmarks = points;
             main.post(() -> { if (!closed) output.reading(sample, landmarks, transform, time); });
         } catch (RuntimeException | LinkageError e) {
             main.post(() -> { if (!closed) fail("手部识别未能运行，请重新开启镜头。"); });
         } finally { frame.close(); }
-    }
-
-    private static int singleRight(HandLandmarkerResult result) {
-        int index = -1;
-        for (int i = 0; i < result.handedness().size(); i++) {
-            List<Category> categories = result.handedness().get(i);
-            if (categories.isEmpty()) continue;
-            Category c = categories.get(0);
-            if (!"Right".equals(c.categoryName()) || !(c.score() >= .75f)) continue;
-            List<NormalizedLandmark> p = result.landmarks().get(i);
-            if (p.size() != 21 || result.worldLandmarks().get(i).size() != 21) continue;
-            boolean complete = true;
-            for (NormalizedLandmark pt : p) complete &= pt.x() >= -.08f && pt.x() <= 1.08f
-                    && pt.y() >= -.08f && pt.y() <= 1.08f;
-            if (!complete) continue;
-            if (index >= 0) return -1; // Two candidate right hands: do not guess the operator.
-            index = i;
-        }
-        return index;
     }
 
     private void fail(String message) {
