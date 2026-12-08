@@ -2,9 +2,9 @@
 <resources>
     <style name="HandStudioTheme" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:fontFamily">sans</item>
-        <item name="android:colorAccent">#9CE7D6</item>
-        <item name="android:windowBackground">#101A20</item>
-        <item name="android:statusBarColor">#101A20</item>
-        <item name="android:navigationBarColor">#1B2A31</item>
+        <item name="android:colorAccent">#B8C5FF</item>
+        <item name="android:windowBackground">#10121B</item>
+        <item name="android:statusBarColor">#10121B</item>
+        <item name="android:navigationBarColor">#1D2030</item>
     </style>
 </resources>

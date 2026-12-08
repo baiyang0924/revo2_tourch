@@ -40,8 +40,9 @@ final class NavIcon extends View {
                 body.lineTo(3,20);body.close();c.drawPath(body,p);c.drawCircle(12,13,3.1f,p);
                 break;
             default:
-                c.drawRoundRect(3,4,21,12,2.5f,2.5f,p); c.drawRoundRect(3,15,21,21,2.5f,2.5f,p);
-                c.drawPoint(7,8,p);c.drawPoint(7,18,p);c.drawLine(12,8,17,8,p);
+                c.drawRoundRect(3,11,21,20,3,3,p);
+                c.drawArc(5,2,19,13,218,104,false,p);c.drawArc(8,5,16,11,218,104,false,p);
+                c.drawPoint(7,15.5f,p);c.drawLine(12,15.5f,17,15.5f,p);
         }
         c.restore();
     }

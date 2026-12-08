@@ -11,26 +11,27 @@ import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.FrameLayout;
 
 final class StudioStyle {
     final Context context;
     final boolean dark;
     final int paper, card, ink, secondary, accent, tint, line, danger;
-    static final int STAGE = 0xff142f3a;
-    static final int SIGNAL = 0xff8ce5d1;
+    static final int STAGE = 0xff1b2853;
+    static final int SIGNAL = 0xffb9c8ff;
     static final int MATCH = -1, WRAP = -2;
 
     StudioStyle(Context context) {
         this.context = context;
         dark = (context.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
-        paper = dark ? 0xff101a20 : 0xfff2f6f6;
-        card = dark ? 0xff1b2a31 : 0xffffffff;
-        ink = dark ? 0xffedf5f4 : 0xff132d36;
-        secondary = dark ? 0xffafc5c8 : 0xff49616b;
-        accent = dark ? 0xff9ce7d6 : 0xff006b60;
-        tint = dark ? 0xff25413f : 0xffe0f1eb;
-        line = dark ? 0xff384c54 : 0xffd5e1e1;
+        paper = dark ? 0xff10121b : 0xfff5f5fa;
+        card = dark ? 0xff1d2030 : 0xffffffff;
+        ink = dark ? 0xfff3f4ff : 0xff191d30;
+        secondary = dark ? 0xffb3b8d0 : 0xff525b73;
+        accent = dark ? 0xffb8c5ff : 0xff344fd1;
+        tint = dark ? 0xff2d3353 : 0xffebedfc;
+        line = dark ? 0xff3e435a : 0xffdce0ee;
         danger = dark ? 0xffffb7a4 : 0xff9a3c2b;
     }
 
@@ -84,7 +85,7 @@ final class StudioStyle {
     void surface(View view, int color, int radius, boolean clickable) {
         GradientDrawable base = shape(color, radius);
         if (clickable) {
-            view.setBackground(new RippleDrawable(ColorStateList.valueOf(0x332f9487), base, null));
+            view.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33394fd7), base, null));
         } else view.setBackground(base);
     }
 
@@ -93,6 +94,26 @@ final class StudioStyle {
         surface(box, card, 20, false);
         padding(box, 16, 14);
         return box;
+    }
+
+    FrameLayout modelStage(String title,String note,HandDiagram hand) {
+        FrameLayout box=new FrameLayout(context);
+        GradientDrawable bg=new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{0xff172344,0xff2a3c7c,0xff445caa});
+        bg.setCornerRadius(dp(22)); box.setBackground(bg);box.setClipToOutline(true);
+        LinearLayout split=row(); padding(split,18,10); box.addView(split,new FrameLayout.LayoutParams(MATCH,WRAP,Gravity.CENTER));
+        LinearLayout words=column();
+        TextView heading=text(title,22,0xfffafaff,true);
+        add(words,heading,0);add(words,text(note,14,0xffd5dfff,false),5);
+        split.addView(words,new LinearLayout.LayoutParams(0,WRAP,.9f));
+        split.addView(hand,new LinearLayout.LayoutParams(0,dp(144),1.15f));
+        box.setMinimumHeight(dp(168));
+        return box;
+    }
+
+    void segment(Button b,boolean selected){
+        b.setSelected(selected);b.setTextColor(selected?ink:secondary);
+        surface(b,selected?card:tint,10,true);padding(b,4,5);
     }
 
     Button button(String label, Runnable action) {
@@ -111,7 +132,7 @@ final class StudioStyle {
     }
 
     void paintButton(Button b, boolean primary) {
-        int foreground = primary ? (dark ? 0xff07372e : 0xffffffff) : ink;
+        int foreground = primary ? (dark ? 0xff15204f : 0xffffffff) : ink;
         b.setTextColor(new ColorStateList(new int[][]{new int[]{-android.R.attr.state_enabled}, new int[]{}},
                 new int[]{secondary, foreground}));
         surface(b, !b.isEnabled() ? line : primary ? accent : tint, 13, true);

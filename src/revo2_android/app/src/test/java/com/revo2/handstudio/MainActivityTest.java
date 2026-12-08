@@ -80,8 +80,33 @@ public class MainActivityTest {
         assertTrue(connect.performClick());
         require(root, "设备连接");
         require(root, "连接并读取");
-        require(root, "选择 SSH 私钥（可选）");
+        assertTrue(require(root, "一键配置").isShown());
+        assertFalse(require(root, "机器人地址").isShown());
+        require(root, "手动设置").performClick();
+        assertTrue(require(root, "机器人地址").isShown());
+        require(root, "使用登录密钥");
         verify(connection, never()).arm();
+    }
+
+    @Test public void importingAProfileFillsTheLoginAndWaitsForCredentials() throws Exception {
+        require(root,"连接机器人").performClick();
+        java.io.File file = new java.io.File(app.getCacheDir(),"sample.revo");
+        String data = new org.json.JSONObject().put("type",RobotSetup.TYPE).put("host","192.0.2.8")
+                .put("user","operator").put("port",2222).toString();
+        java.nio.file.Files.write(file.toPath(),data.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        app.onActivityResult(DevicePanel.PICK_PROFILE,android.app.Activity.RESULT_OK,
+                new android.content.Intent().setData(android.net.Uri.fromFile(file)));
+        assertTrue(require(root,"operator @ 192.0.2.8").isShown());
+        assertFalse(require(root,"机器人地址").isShown());
+        require(root,"连接并读取").performClick();
+        verify(connection,never()).connect(anyString(),anyInt(),anyString(),anyString(),nullable(byte[].class));
+        EditText password = root.findViewById(require(root,"登录密码").getLabelFor());
+        assertNotNull(password.getError());
+        password.setText("test-only");
+        require(root,"连接并读取").performClick();
+        verify(connection).connect("192.0.2.8",2222,"operator","test-only",null);
+        assertEquals(0,password.length());
+        verify(connection,never()).arm();
     }
 
     @Test public void liveAndPreviewRouteUserChangesToDifferentCommands() {

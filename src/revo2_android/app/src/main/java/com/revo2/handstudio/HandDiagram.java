@@ -1,105 +1,67 @@
 package com.revo2.handstudio;
 
 import android.content.Context;
-import android.graphics.Canvas;
-import android.graphics.Color;
-import android.graphics.Paint;
-import android.graphics.Path;
-import android.graphics.RectF;
+import android.graphics.*;
 import android.view.View;
+import org.json.JSONArray;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
 
-/** Local target illustration; uses the same six axes as the robot and gesture editor. */
+/** A fixed view of the official Revo 2 mesh. All instances share the pose atlas. */
 final class HandDiagram extends View {
-    private final Paint pen = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final double[] pose = new double[6];
+    private static Rect[] source;
+    private static RectF[] placement;
+    private static int[] sheet;
+    private static Bitmap[] atlas;
+    private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
+    private final int[] frame={0,1,22,43,64,85};
     private final boolean large;
 
-    HandDiagram(Context context, boolean large) {
+    HandDiagram(Context context,boolean large){
         super(context);
-        this.large = large;
+        this.large=large;
+        load(context);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
     }
 
-    void pose(double[] values) {
-        System.arraycopy(values, 0, pose, 0, 6);
+    private static synchronized void load(Context c){
+        if(atlas!=null)return;
+        try(BufferedReader reader=new BufferedReader(new InputStreamReader(c.getAssets().open("hand/layers.json"),StandardCharsets.UTF_8))){
+            JSONArray rows=new JSONArray(reader.readLine());
+            source=new Rect[rows.length()]; placement=new RectF[rows.length()]; sheet=new int[rows.length()];
+            int highest=0;
+            for(int i=0;i<rows.length();i++){
+                JSONArray r=rows.getJSONArray(i);
+                int x=r.getInt(1), y=r.getInt(2), w=r.getInt(3), h=r.getInt(4), l=r.getInt(5), t=r.getInt(6);
+                sheet[i]=r.getInt(0); highest=Math.max(highest,sheet[i]);
+                source[i]=new Rect(x,y,x+w,y+h); placement[i]=new RectF(l,t,l+w,t+h);
+            }
+            Bitmap[] bitmaps=new Bitmap[highest+1];
+            for(int i=0;i<bitmaps.length;i++)try(InputStream in=c.getAssets().open("hand/layer"+i+".png")){
+                bitmaps[i]=BitmapFactory.decodeStream(in);
+                if(bitmaps[i]==null)throw new IOException("invalid pose atlas");
+            }
+            atlas=bitmaps;
+        }catch(Exception e){throw new IllegalStateException("无法读取内置手型模型",e);}
+    }
+
+    void pose(double[] pose){
+        for(int i=0;i<4;i++)frame[i+1]=1+i*21+(int)Math.round(pose[5-i]/5);
+        frame[5]=85+11*(int)Math.round(pose[0]/10)+(int)Math.round(pose[1]/10);
         invalidate();
     }
 
-    private void color(int color) {
-        pen.setStyle(Paint.Style.FILL);
-        pen.setColor(color);
-    }
-
-    private void segment(Canvas c, float x, float y, float nx, float ny, float w, int shell) {
-        pen.setStrokeCap(Paint.Cap.ROUND);
-        color(0xff37515f);
-        pen.setStrokeWidth(w + 3);
-        c.drawLine(x,y,nx,ny,pen);
-        color(shell);
-        pen.setStrokeWidth(w);
-        c.drawLine(x,y,nx,ny,pen);
-        color(0xff728f9a);
-        c.drawCircle(x,y,w*.43f,pen);
-        color(0xffc1d4d7);
-        c.drawCircle(x,y,w*.20f,pen);
-    }
-
-    private void finger(Canvas c, int axis, float x, float y, float length, float fan) {
-        float[] parts = {.45f, .32f, .23f};
-        float[] bend = {67, 122, 162};
-        for (int i=0; i<3; i++) {
-            double a = Math.toRadians(bend[i] * pose[axis]/100);
-            float dx = (float)(parts[i]*length*(fan*Math.cos(a)+.28*Math.sin(a)));
-            float dy = (float)(parts[i]*length*(-Math.cos(a)+.53*Math.sin(a)));
-            int shade = Color.rgb(226 - i*7,237 - i*6,236 - i*6);
-            segment(c,x,y,x+dx,y+dy,11-i*1.35f,shade);
-            x+=dx;
-            y+=dy;
+    @Override protected void onDraw(Canvas c){
+        float w=getWidth(),h=getHeight();
+        if(large){
+            paint.setStyle(Paint.Style.STROKE);paint.setColor(0x205792ff);paint.setStrokeWidth(1);
+            float r=Math.min(w,h)*.50f;
+            c.drawCircle(w*.5f,h*.56f,r,paint);c.drawCircle(w*.5f,h*.56f,r*1.23f,paint);
         }
-    }
-
-    @Override protected void onDraw(Canvas c) {
-        super.onDraw(c);
-        float w = getWidth(), h = getHeight();
-        if (large) {
-            color(0xff35515b);
-            float pitch = Math.max(20,h/8);
-            for (float y=pitch/2; y<h; y+=pitch) {
-                for (float x=pitch/2; x<w; x+=pitch) c.drawCircle(x,y,1f,pen);
-            }
-        }
-        float scale = Math.min(w/180f,h/177f);
-        c.save();
-        c.translate((w-180*scale)/2,(h-177*scale)/2);
-        c.scale(scale,scale);
-        color(0xff557381);
-        c.drawRoundRect(new RectF(71,141,120,172),8,8,pen);
-        color(0xff829ba4);
-        for (int y=151; y<168; y+=6) c.drawRect(74,y,116,y+2,pen);
-        Path palm = new Path();
-        palm.moveTo(59,87); palm.quadTo(83,80,127,85); palm.lineTo(132,105);
-        palm.quadTo(135,129,115,148); palm.quadTo(92,155,70,147);
-        palm.quadTo(51,127,52,111); palm.close();
-        color(0xffa4b9be);
-        c.drawPath(palm,pen);
-        color(0xffdce7e6);
-        c.drawRoundRect(new RectF(69,98,117,136),12,12,pen);
-        color(0xff73919a);
-        c.drawRoundRect(new RectF(81,113,108,119),3,3,pen);
-        finger(c,5,123,89,47,.20f);
-        finger(c,4,105,84,63,.09f);
-        finger(c,3,86,82,71,-.04f);
-        finger(c,2,68,86,62,-.16f);
-        float x=60,y=125;
-        double swing=Math.toRadians(-61+101*pose[0]/100);
-        float[] lengths={20,17,12};
-        for(int i=0;i<3;i++){
-            double curl=Math.toRadians((23+45*i)*pose[1]/100);
-            float dx=(float)(lengths[i]*(Math.sin(swing)*Math.cos(curl)+.32*Math.sin(curl)));
-            float dy=(float)(lengths[i]*(-Math.cos(swing)*Math.cos(curl)+.60*Math.sin(curl)));
-            segment(c,x,y,x+dx,y+dy,13-i*1.8f,0xffa3dcca);
-            x+=dx; y+=dy;
-        }
+        float scale=Math.min(w/230f,h/216f);
+        c.save();c.translate(w/2-203*scale,h/2-172*scale);c.scale(scale,scale);
+        paint.setStyle(Paint.Style.FILL);paint.setColor(0xffffffff);
+        for(int f:frame)c.drawBitmap(atlas[sheet[f]],source[f],placement[f],paint);
         c.restore();
     }
 }

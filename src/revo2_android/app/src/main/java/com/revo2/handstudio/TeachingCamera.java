@@ -213,7 +213,7 @@ final class TeachingCamera {
 
     private void drawLandmarks(Bitmap frame, List<NormalizedLandmark> points) {
         Canvas canvas = new Canvas(frame);
-        joint.setColor(Color.rgb(112, 239, 190));
+        joint.setColor(Color.rgb(255, 198, 98));
         joint.setStrokeWidth(2.5f);
         float w = frame.getWidth(), h = frame.getHeight();
         for (int i = 1; i < 21; i++) {

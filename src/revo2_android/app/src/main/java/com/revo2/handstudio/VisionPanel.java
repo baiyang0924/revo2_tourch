@@ -82,13 +82,21 @@ public final class VisionPanel extends LinearLayout {
         FrameLayout stage = new FrameLayout(activity);
         s.surface(stage, StudioStyle.STAGE, 20, false);
         stage.setClipToOutline(true);
+        HandDiagram guide = new HandDiagram(activity,true);
+        guide.pose(new double[]{22,8,6,10,19,27});
+        FrameLayout.LayoutParams guideSize = new FrameLayout.LayoutParams(s.dp(124),s.dp(124),Gravity.CENTER);
+        guideSize.bottomMargin=s.dp(32);
+        stage.addView(guide,guideSize);
         picture = new ImageView(activity);
         picture.setScaleType(ImageView.ScaleType.FIT_CENTER);
         picture.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         stage.addView(picture, -1, -1);
-        placeholder = s.text("摄像头已关闭", 19, 0xffdceae7, true);
+        placeholder = s.text("摄像头已关闭", 19, 0xffe8edff, true);
         placeholder.setGravity(Gravity.CENTER);
-        stage.addView(placeholder, -1, -1);
+        FrameLayout.LayoutParams caption=new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM);
+        caption.bottomMargin=s.dp(18);stage.addView(placeholder,caption);
+        picture.setBackgroundColor(StudioStyle.STAGE);
+        picture.setVisibility(INVISIBLE);
         addView(stage, new LayoutParams(LayoutParams.MATCH_PARENT, s.dp(228)));
 
         LinearLayout devices = s.card();
@@ -235,6 +243,7 @@ public final class VisionPanel extends LinearLayout {
                 if (epoch != generation) return;
                 picture.setScaleX(mirror ? -1 : 1);
                 picture.setImageBitmap(frame);
+                picture.setVisibility(VISIBLE);
                 placeholder.setVisibility(GONE);
                 onReading(reading, time);
             }
@@ -343,6 +352,7 @@ public final class VisionPanel extends LinearLayout {
         recent.clear();
         stable = 0; lastGood = 0; lastSample = 0;
         picture.setImageDrawable(null);
+        picture.setVisibility(INVISIBLE);
         placeholder.setText("摄像头已关闭");
         placeholder.setVisibility(VISIBLE);
         status.setText("开启摄像头后，将右手完整放入画面。图像仅在本机处理。");

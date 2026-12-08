@@ -122,7 +122,7 @@ public final class MainActivity extends Activity implements HandConnection.Liste
         if(vision!=null){vision.stop();finishRecording();}
         cancelPlayback(true);
         if(next==1)connection.holdIfMoving();
-        if(device!=null)device.eraseKey();
+        if(device!=null)device.leave();
         tab=next;detail=null;activityMessage="";
         if(tab==0 && live && connection.state()==HandConnection.State.ARMED)copy(target,pose);
         buildPage();
@@ -158,10 +158,13 @@ public final class MainActivity extends Activity implements HandConnection.Liste
             LinearLayout item=style.column();item.setGravity(Gravity.CENTER);
             item.setMinimumHeight(style.dp(62));style.padding(item,1,4);
             int color=i==tab?style.accent:style.secondary;
-            item.addView(new NavIcon(this,i,color),new LinearLayout.LayoutParams(style.dp(24),style.dp(24)));
+            FrameLayout glyph=new FrameLayout(this);
+            style.surface(glyph,i==tab?style.tint:style.card,14,false);
+            glyph.addView(new NavIcon(this,i,color),new FrameLayout.LayoutParams(style.dp(22),style.dp(22),Gravity.CENTER));
+            item.addView(glyph,new LinearLayout.LayoutParams(style.dp(54),style.dp(29)));
             TextView label=style.text(TABS[i],13,color,i==tab);label.setGravity(Gravity.CENTER);item.addView(label);
             item.setContentDescription(TABS[i]);item.setSelected(i==tab);item.setFocusable(true);
-            style.surface(item,i==tab?style.tint:style.card,14,true);
+            style.surface(item,style.card,12,true);
             item.setOnClickListener(v->navigate(destination));
             style.expand(nav,item);
         }
@@ -169,18 +172,14 @@ public final class MainActivity extends Activity implements HandConnection.Liste
     }
 
     private void stage(String caption){
-        LinearLayout stage=style.column();style.surface(stage,StudioStyle.STAGE,20,false);
-        style.padding(stage,16,10);
-        style.add(stage,style.text(caption,16,0xffe8f5f2,true),0);
         hand=new HandDiagram(this,true);hand.pose(pose);
-        stage.addView(hand,new LinearLayout.LayoutParams(-1,style.dp(155)));
-        style.add(content,stage,12);
+        style.add(content,style.modelStage(caption,"Revo 2  /  右手",hand),12);
     }
 
     private void buildControls(){
         stage("目标手型");
         motor=style.button("",this::toggleMotor);style.add(content,motor,10);
-        LinearLayout selector=style.row();style.surface(selector,style.card,15,false);style.padding(selector,3,3);
+        LinearLayout selector=style.row();style.surface(selector,style.tint,13,false);style.padding(selector,3,3);
         liveButton=style.button("实时控制",()->setLive(true));
         previewButton=style.button("手势预览",()->setLive(false));
         style.expand(selector,liveButton);style.expand(selector,previewButton);style.add(content,selector,12);
@@ -223,31 +222,36 @@ public final class MainActivity extends Activity implements HandConnection.Liste
 
     private void buildLibrary(){
         if(book==null){style.add(content,style.text(activityMessage,16,style.danger,false),12);return;}
-        LinearLayout tabs=style.row();
+        LinearLayout tabs=style.row();style.surface(tabs,style.tint,13,false);style.padding(tabs,3,3);
         String[] names={"静态手势","连续动作","我的手势"};
         for(int i=0;i<3;i++){
             final int next=i;
             Button b=style.button(names[i],()->{filter=next;buildPage();});
-            style.paintButton(b,i==filter);b.setSelected(i==filter);style.expand(tabs,b);
+            style.segment(b,i==filter);style.expand(tabs,b);
         }
         style.add(content,tabs,12);
         style.add(content,style.button("＋ 新建手势",()->edit(null)),8);
         List<GestureBook.Gesture> list=filter==2?book.custom:book.builtin;
         if(list.isEmpty())style.add(content,style.text("还没有保存手势。可以从当前手型开始，也可以录制一次示教。",16,style.secondary,false),16);
+        LinearLayout pair=null;int column=0;
+        boolean single=getResources().getConfiguration().fontScale>1.4f || getResources().getConfiguration().screenWidthDp<340;
         for(GestureBook.Gesture g:list){
             if(filter!=2 && (g.frames.size()==1)!=(filter==0))continue;
-            LinearLayout row=style.row();style.surface(row,style.card,16,true);style.padding(row,12,10);
+            if(column==0){pair=style.row();pair.setGravity(Gravity.TOP);style.add(content,pair,10);}
+            LinearLayout row=style.column();style.surface(row,style.card,16,true);style.padding(row,10,10);
             HandDiagram thumb=new HandDiagram(this,false);
-            style.surface(thumb,StudioStyle.STAGE,10,false);
+            style.surface(thumb,style.dark?0xff282f4b:0xffe4e8f6,10,false);
             thumb.pose(g.frames.get(g.frames.size()==1?0:g.frames.size()/2).pose);
-            row.addView(thumb,new LinearLayout.LayoutParams(style.dp(58),style.dp(58)));
-            LinearLayout labels=style.column();style.padding(labels,12,0);
-            style.add(labels,style.text(g.name,17,style.ink,true),0);
-            style.add(labels,style.text(frameInfo(g),14,style.secondary,false),2);style.expand(row,labels);
-            row.addView(style.text("›",23,style.secondary,false));
+            row.addView(thumb,new LinearLayout.LayoutParams(-1,style.dp(88)));
+            style.add(row,style.text(g.name,16,style.ink,true),8);
+            style.add(row,style.text(frameInfo(g),13,style.secondary,false),2);
             row.setFocusable(true);row.setContentDescription(g.name+"，"+frameInfo(g)+"，查看手势");
-            row.setOnClickListener(v->{detail=g;buildPage();});style.add(content,row,8);
+            row.setOnClickListener(v->{detail=g;buildPage();});
+            LinearLayout.LayoutParams tile=new LinearLayout.LayoutParams(0,-2,1);
+            if(column==1)tile.leftMargin=style.dp(8);pair.addView(row,tile);
+            column=single?0:1-column;
         }
+        if(column==1 && pair!=null)style.expand(pair,new View(this));
     }
 
     private String frameInfo(GestureBook.Gesture g){
@@ -392,6 +396,7 @@ public final class MainActivity extends Activity implements HandConnection.Liste
             case ARMED:label="电机已启用";break;
             default:label="离线";
         }
+        status.setTextColor(state==HandConnection.State.OFFLINE?style.secondary:style.accent);
         status.setText("●  "+label);status.setContentDescription("设备状态："+label+"，查看连接");
         hold.setVisibility(armed||aligning?View.VISIBLE:View.GONE);
         if(device!=null)device.update(state,connectionMessage);
@@ -399,8 +404,7 @@ public final class MainActivity extends Activity implements HandConnection.Liste
             String action=armed?"已启用 · 关闭电机":aligning?"对齐中 · 关闭电机":
                     state==HandConnection.State.CONNECTED?"启用电机":state==HandConnection.State.CONNECTING?"正在连接机器人":"连接机器人";
             motor.setText(action);style.paintButton(motor,true);
-            style.paintButton(liveButton,live);liveButton.setSelected(live);
-            style.paintButton(previewButton,!live);previewButton.setSelected(!live);
+            style.segment(liveButton,live);style.segment(previewButton,!live);
             apply.setVisibility(live?View.GONE:View.VISIBLE);apply.setEnabled(armed);style.paintButton(apply,false);
             notice.setText(!activityMessage.isEmpty()?activityMessage:
                     !live?"拖动只预览手型，点应用后发送。":
@@ -434,12 +438,13 @@ public final class MainActivity extends Activity implements HandConnection.Liste
         super.onPause();
     }
     @Override protected void onStop(){
+        if(device!=null)device.cancelSearch();
         foreground=false;main.removeCallbacks(tick);cancelPlayback(false);
         if(vision!=null)vision.stop();finishRecording();
         if(connection.state()!=HandConnection.State.OFFLINE)connection.disconnect();
         super.onStop();
     }
-    @Override protected void onDestroy(){if(device!=null)device.eraseKey();super.onDestroy();}
+    @Override protected void onDestroy(){if(device!=null)device.leave();super.onDestroy();}
     @Override protected void onSaveInstanceState(Bundle out){
         super.onSaveInstanceState(out);out.putDoubleArray("draft",pose.clone());out.putBoolean("live",live);
         out.putInt("tab",tab);out.putInt("filter",filter);
@@ -455,5 +460,6 @@ public final class MainActivity extends Activity implements HandConnection.Liste
     @Override protected void onActivityResult(int code,int result,Intent data){
         super.onActivityResult(code,result,data);
         if(code==DevicePanel.PICK_KEY && result==RESULT_OK && data!=null && device!=null)device.readKey(data.getData());
+        if(code==DevicePanel.PICK_PROFILE && result==RESULT_OK && data!=null && device!=null)device.readProfile(data.getData());
     }
 }

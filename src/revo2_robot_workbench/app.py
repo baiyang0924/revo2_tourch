@@ -366,6 +366,8 @@ class App:
         label(row,'SSH 用户名').pack(side='left',padx=(0,8));ttk.Entry(row,textvariable=self.user,width=13).pack(side='left')
         button(row,'读取实际位置',self.read_positions).pack(side='left',padx=12)
         button(row,'打开数据目录',lambda:os.startfile(str(DATA))).pack(side='left')
+        from phone_setup import show_phone_setup
+        button(row,'分享给手机',lambda:show_phone_setup(self)).pack(side='left',padx=6)
         instructions=('1. 笔记本连接机器人所在网络，填入 IP，点击“连接并读取”。\n'
                       '2. 启用电机后，默认拖动滑条即控制对应手指。选择“手势预览”可先调整模型，再点“应用手势”。\n'
                       '3. 视觉手套：开启摄像头，完成三步校准，再开始模仿。\n'
