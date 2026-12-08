@@ -2,6 +2,10 @@ package com.revo2.handstudio;
 
 import android.app.AlertDialog;
 import android.os.Bundle;
+import android.os.SystemClock;
+import java.time.Duration;
+import org.mockito.ArgumentCaptor;
+import org.robolectric.util.ReflectionHelpers;
 import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
@@ -90,9 +94,9 @@ public class MainActivityTest {
 
     @Test public void completedDownloadContinuesToInstallerAfterSourcePermission() throws Exception {
         // Robolectric creates a new filesDir per test while FileProvider caches the previous root.
-        java.util.Map<?,?> roots=org.robolectric.util.ReflectionHelpers.getStaticField(androidx.core.content.FileProvider.class,"sCache");
+        java.util.Map<?,?> roots=ReflectionHelpers.getStaticField(androidx.core.content.FileProvider.class,"sCache");
         roots.clear();
-        org.robolectric.util.ReflectionHelpers.setStaticField(AppUpdates.class,"instance",null);
+        ReflectionHelpers.setStaticField(AppUpdates.class,"instance",null);
         android.content.pm.PackageManager pm=app.getPackageManager();
         org.robolectric.shadows.ShadowPackageManager fake=Shadows.shadowOf(pm);
         int flags=android.content.pm.PackageManager.GET_PROVIDERS | android.content.pm.PackageManager.GET_META_DATA
@@ -207,6 +211,61 @@ public class MainActivityTest {
         require(root,"预览完整手势").performClick();
         verify(connection,never()).setPose(any(double[].class));
         assertFalse(require(root,"启用电机后可执行").isEnabled());
+    }
+
+    @Test public void visionRecoversFromBridgeAlignmentUsingPhysicalPoseAndRejectsPreAlignmentFrames() {
+        when(connection.state()).thenReturn(HandConnection.State.ARMED);
+        app.onState(HandConnection.State.ARMED,"",new double[6]);
+        require(root,"视觉").performClick();
+        VisionPanel panel = ReflectionHelpers.getField(app,"vision");
+        ReflectionHelpers.setField(panel,"camera",mock(TeachingCamera.class));
+        ReflectionHelpers.callInstanceMethod(panel,"setControlState");
+        require(root,"开始跟随").performClick();
+        VisionMapper.Reading fist = new VisionMapper.Reading(new double[]{40,78,86,86,86,86},true);
+        for(int i=0;i<3;i++){
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(40));
+            panel.onReading(fist,SystemClock.elapsedRealtime(),true);
+        }
+        verify(connection,atLeastOnce()).setPose(any());
+        clearInvocations(connection);
+        when(connection.state()).thenReturn(HandConnection.State.ALIGNING);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(40));
+        // The bridge's state may change before its main-thread callback arrives.
+        panel.onReading(fist,SystemClock.elapsedRealtime(),true);
+        app.onState(HandConnection.State.ALIGNING,"",null);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(400));
+        double[] baseline = {11,12,13,14,15,16};
+        when(connection.state()).thenReturn(HandConnection.State.ARMED);
+        app.onState(HandConnection.State.ARMED,"",baseline);
+        long now = SystemClock.elapsedRealtime();
+        panel.onReading(fist,now-20,true);
+        panel.onReading(fist,now+1,true); // future capture
+        panel.onReading(fist,now,true);
+        verify(connection,never()).setPose(any());
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(30));
+        long firstCapture = SystemClock.elapsedRealtime();
+        panel.onReading(fist,firstCapture,true);
+        ArgumentCaptor<double[]> sent = ArgumentCaptor.forClass(double[].class);
+        verify(connection).setPose(sent.capture());
+        assertArrayEquals(baseline,sent.getValue(),.001);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(30));
+        long secondCapture = SystemClock.elapsedRealtime();
+        panel.onReading(fist,secondCapture,true);
+        verify(connection,times(2)).setPose(sent.capture());
+        double increase = sent.getValue()[2] - baseline[2];
+        assertTrue("index movement " + increase, increase > 0 && increase <= .22*(secondCapture-firstCapture)+.001);
+
+        when(connection.state()).thenReturn(HandConnection.State.CONNECTED);
+        app.onState(HandConnection.State.CONNECTED,"",null);
+        when(connection.state()).thenReturn(HandConnection.State.ARMED);
+        app.onState(HandConnection.State.ARMED,"",baseline);
+        clearInvocations(connection);
+        for(int i=0;i<3;i++){
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(30));
+            panel.onReading(fist,SystemClock.elapsedRealtime(),true);
+        }
+        verify(connection,never()).setPose(any());
+        require(root,"开始跟随");
     }
 
     @Test public void leavingForegroundDisconnectsAnArmedSession() {

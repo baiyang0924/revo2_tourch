@@ -300,6 +300,7 @@ public final class MainActivity extends Activity implements HandConnection.Liste
     private void buildVision(){
         vision=new VisionPanel(this,new VisionPanel.Listener(){
             public boolean canFollow(){return interactive && tab==2 && live && connection.state()==HandConnection.State.ARMED;}
+            public boolean isAligning(){return interactive && tab==2 && live && connection.state()==HandConnection.State.ALIGNING;}
             public void onHold(){if(!handlingAlignment && connection.state()==HandConnection.State.ARMED)connection.hold();}
             public void onCameraClosed(){finishRecording();}
             public void onPose(float[] sample,boolean following){
@@ -374,7 +375,13 @@ public final class MainActivity extends Activity implements HandConnection.Liste
         if(next!=HandConnection.State.ARMED || aligned!=null){
             if(playback!=null && playback.hardware)cancelPlayback(false);
             handlingAlignment=true;
-            try{if(vision!=null)vision.cancelFollow();}
+            try{
+                if(vision!=null){
+                    if(next==HandConnection.State.ALIGNING || next==HandConnection.State.ARMED)
+                        vision.onOutputAlignment(aligned);
+                    else vision.cancelFollow();
+                }
+            }
             finally{handlingAlignment=false;}
         }
         if(aligned!=null){

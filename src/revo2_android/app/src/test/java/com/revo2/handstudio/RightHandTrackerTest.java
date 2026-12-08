@@ -28,8 +28,11 @@ public class RightHandTrackerTest {
         assertEquals(0,select("Right",.63f,.21f,220));
         assertEquals(-1,select("Left",.98f,.22f,250));
         assertEquals(-1,select("Right",.68f,.71f,260));
-        assertEquals(-1,select("Right",.68f,.22f,480));
-        assertEquals(0,select("Right",.91f,.22f,500));
+        assertEquals(0,select("Right",.53f,.22f,700));
+        assertEquals(0,select("Right",.62f,.23f,1000));
+        assertEquals(-1,select("Left",.93f,.23f,1300));
+        assertEquals(-1,select("Right",.68f,.22f,1810));
+        assertEquals(0,select("Right",.91f,.22f,1840));
     }
     @Test public void ambiguousHandsCannotAcquireOrTakeOver() {
         List<List<Category>> labels = Arrays.asList(label("Right",.9f),label("Right",.92f));

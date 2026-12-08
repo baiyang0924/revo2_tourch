@@ -8,19 +8,21 @@ import java.util.List;
 final class RightHandTracker {
     private static final int[] PALM = {0, 5, 9, 13, 17};
     private float x, y, span;
-    private long lastConfident = -1, lastSeen = -1;
+    // Keep palm identity across a short gap, independently of motor command freshness.
+    private static final long PALM_MEMORY_MS = 800;
+    private long lastSeen = -1;
 
     int select(List<List<Category>> handedness, List<List<NormalizedLandmark>> hands, long time) {
         int selected = -1;
-        float nextX = 0, nextY = 0, nextSpan = 0, nextScore = 0;
-        boolean tracking = lastSeen >= 0 && time - lastSeen < VisionPanel.TRACK_TIMEOUT_MS;
+        float nextX = 0, nextY = 0, nextSpan = 0;
+        boolean tracking = lastSeen >= 0 && time - lastSeen <= PALM_MEMORY_MS;
         for (int i = 0; i < Math.min(handedness.size(), hands.size()); i++) {
             List<Category> labels = handedness.get(i);
             List<NormalizedLandmark> points = hands.get(i);
             if (labels.isEmpty() || points.size() != 21) continue;
             Category label = labels.get(0);
             float score = label.score();
-            if (!"Right".equals(label.categoryName()) || !(score >= .55f)) continue;
+            if (!"Right".equals(label.categoryName()) || !(score >= (tracking ? .5f : .75f))) continue;
             boolean valid = true;
             for (NormalizedLandmark p : points)
                 valid &= p.x() >= -.08f && p.x() <= 1.08f && p.y() >= -.08f && p.y() <= 1.08f;
@@ -35,14 +37,12 @@ final class RightHandTracker {
                 double radius = Math.max(.045, span*.65) + Math.min(.16, (time-lastSeen)*.0006);
                 if (Math.hypot(cx-x,cy-y) > radius || size < .45*span || size > 2.2*span) continue;
             }
-            if (score < .75f && (!tracking || time-lastConfident >= VisionPanel.TRACK_TIMEOUT_MS)) continue;
             if (selected >= 0) return -1;
             selected = i;
-            nextX = cx; nextY = cy; nextSpan = size; nextScore = score;
+            nextX = cx; nextY = cy; nextSpan = size;
         }
         if (selected >= 0) {
             x = nextX; y = nextY; span = nextSpan; lastSeen = time;
-            if (nextScore >= .75f) lastConfident = time;
         }
         return selected;
     }

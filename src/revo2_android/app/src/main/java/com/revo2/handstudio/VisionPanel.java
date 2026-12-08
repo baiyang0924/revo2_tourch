@@ -40,6 +40,7 @@ public final class VisionPanel extends LinearLayout {
     public interface Listener {
         void onPose(float[] pose, boolean following);
         boolean canFollow();
+        default boolean isAligning() { return false; }
         void onHold();
         default void onCameraClosed() {}
     }
@@ -65,9 +66,11 @@ public final class VisionPanel extends LinearLayout {
     private final ArrayList<Lens> lenses = new ArrayList<>();
     static final long TRACK_TIMEOUT_MS = 350;
     private static final long CONFIRM_WINDOW_MS = 600;
+    private static final long MAX_SILENCE_MS = 650;
     static final long OUTLINE_HOLD_MS = 750;
     static final long FOLLOW_WAIT_MS = 5000;
-    private enum Mode { PREVIEW, WAITING, FOLLOWING }
+    static final long RECOVERY_MS = 3000;
+    private enum Mode { PREVIEW, WAITING, FOLLOWING, RECOVERING }
     private final PreviewView picture;
     private final Landmarks overlay;
     private final Runnable clearOverlay, fadeOverlay;
@@ -121,7 +124,8 @@ public final class VisionPanel extends LinearLayout {
     private TeachingCamera camera;
     private Mode mode = Mode.PREVIEW;
     private int generation, validFrames;
-    private long lastGood = -1, lastSample = -1, requestedAt, waitUntil;
+    private long lastGood = -1, lastSample = -1, lastArrival, silenceLimit, lastCommandAt, requestedAt, waitUntil;
+    private double[] recoveryBaseline;
 
     public VisionPanel(Activity activity, Listener listener) {
         super(activity);
@@ -203,7 +207,7 @@ public final class VisionPanel extends LinearLayout {
         calibrationButton.setText(mapper.calibrated() ? "重新校准" : actions[step]);
         calibrationButton.setEnabled(live);
         s.paintButton(calibrationButton, false);
-        followButton.setText(mode == Mode.FOLLOWING ? "停止跟随" : mode == Mode.WAITING ? "取消等待" : "开始跟随");
+        followButton.setText(mode == Mode.PREVIEW ? "开始跟随" : mode == Mode.WAITING ? "取消等待" : "停止跟随");
         followButton.setEnabled(live);
         s.paintButton(followButton, live);
     }
@@ -327,21 +331,47 @@ public final class VisionPanel extends LinearLayout {
 
     // A press and a camera callback both reconcile deadlines before using this state.
     // This also handles a delayed main thread receiving a frame before its timeout callback.
-    private void expire(long now) {
-        if (mode == Mode.WAITING && now >= waitUntil) {
-            cancelFollow();
-            status.setText("等待已结束。右手入镜后可再次点开始跟随。");
-        }
-        if (validFrames == 0 || now - lastGood < TRACK_TIMEOUT_MS) return;
+    private void recover(long now) {
+        if (mode != Mode.FOLLOWING) return;
+        mode = Mode.RECOVERING;
+        requestedAt = now;
         validFrames = 0;
         recent.clear();
-        if (mode == Mode.FOLLOWING) {
+        waitUntil = lastCommandAt + RECOVERY_MS;
+        main.postDelayed(endWait, Math.max(0, waitUntil - now));
+        status.setText("已保持姿态，3 秒内重新识别右手会自动继续。");
+    }
+
+    void onOutputAlignment(double[] baseline) {
+        long now = SystemClock.elapsedRealtime();
+        recover(now);
+        if (mode != Mode.RECOVERING && mode != Mode.WAITING) return;
+        // Only frames captured after the new physical baseline may restart motion.
+        requestedAt = now;
+        validFrames = 0;
+        recent.clear();
+        recoveryBaseline = baseline == null ? null : baseline.clone();
+        expire(now);
+    }
+
+    private void expire(long now) {
+        if (validFrames > 0 && now - lastArrival >= silenceLimit) {
+            validFrames = 0;
+            recent.clear();
+            if (mode == Mode.FOLLOWING) {
+                recover(now);
+                listener.onHold();
+            } else if (mode == Mode.WAITING) {
+                status.setText("正在等待新的右手姿态，识别恢复后开始跟随。");
+            } else if (mode == Mode.PREVIEW) {
+                status.setText("等待右手，请让手掌和手腕完整入镜。");
+            }
+        }
+        if ((mode == Mode.WAITING || mode == Mode.RECOVERING) && now >= waitUntil) {
+            boolean lost = mode == Mode.RECOVERING;
             cancelFollow();
-            status.setText("右手追踪中断，已保持当前目标。重新识别后可再次开始跟随。");
-        } else if (mode == Mode.WAITING) {
-            status.setText("正在等待新的右手姿态，识别恢复后开始跟随。");
-        } else {
-            status.setText("等待右手，请让手掌和手腕完整入镜。");
+            status.setText(lost ? "右手跟随未能在 3 秒内恢复，已停止。可再次点开始跟随。" :
+                    "等待已结束。右手入镜后可再次点开始跟随。");
         }
     }
 
@@ -354,8 +384,16 @@ public final class VisionPanel extends LinearLayout {
         expire(now);
         if (time <= lastSample || time > now) return;
         lastSample = time;
-        if (mode != Mode.PREVIEW && !listener.canFollow()) cancelFollow();
+        if (mode != Mode.PREVIEW && !listener.canFollow()) {
+            if (listener.isAligning()) {
+                recover(now);
+                return;
+            }
+            cancelFollow();
+        }
+        if ((mode == Mode.RECOVERING || mode == Mode.WAITING) && time < requestedAt) return;
         if (reading == null || now - time >= TRACK_TIMEOUT_MS) {
+            if (mode == Mode.RECOVERING) validFrames = 0;
             if (mode == Mode.PREVIEW && validFrames == 0 && visibleHand)
                 status.setText(reading == null ? "正在确认关节姿态，请让手掌和手腕完整入镜。" : "姿态数据延迟，正在等待新画面。");
             else if (mode == Mode.PREVIEW && validFrames == 0 && lastGood < 0)
@@ -363,10 +401,15 @@ public final class VisionPanel extends LinearLayout {
             recent.clear();
             return;
         }
-        validFrames = lastGood >= 0 && time-lastGood < CONFIRM_WINDOW_MS ? 2 : 1;
+        validFrames = validFrames > 0 && time-lastGood < CONFIRM_WINDOW_MS ? 2 : 1;
+        // Measure cadence separately from capture age. A slow camera can still deliver fresh poses.
+        long interval = Math.max(time - lastGood, now - lastArrival);
+        silenceLimit = validFrames == 1 ? CONFIRM_WINDOW_MS :
+                Math.max(TRACK_TIMEOUT_MS, Math.min(MAX_SILENCE_MS, interval + 100));
         lastGood = time;
+        lastArrival = now;
         main.removeCallbacks(checkDeadline);
-        main.postDelayed(checkDeadline, TRACK_TIMEOUT_MS - (now - time));
+        main.postDelayed(checkDeadline, silenceLimit);
         if (validFrames < 2) {
             if (mode == Mode.PREVIEW) status.setText("正在确认右手…");
             return;
@@ -375,8 +418,13 @@ public final class VisionPanel extends LinearLayout {
             recent.addLast(new Sample(time, reading.angles));
             while (recent.size() > 12 || recent.peekFirst().time < time - 600) recent.removeFirst();
         } else recent.clear();
-        if (mode == Mode.WAITING && time >= requestedAt) beginFollow();
+        if (mode == Mode.WAITING || mode == Mode.RECOVERING) {
+            if (recoveryBaseline != null) mapper.startAt(recoveryBaseline, time);
+            recoveryBaseline = null;
+            beginFollow();
+        }
         boolean following = mode == Mode.FOLLOWING;
+        if (following) lastCommandAt = time;
         String message = following ? "正在跟随右手" : "已识别右手 · 预览中";
         if (mode != Mode.WAITING && !message.contentEquals(status.getText())) status.setText(message);
         listener.onPose(mapper.map(reading.angles, time), following);
@@ -435,10 +483,12 @@ public final class VisionPanel extends LinearLayout {
     public void cancelFollow() {
         if (mode == Mode.PREVIEW) return;
         boolean wasFollowing = mode == Mode.FOLLOWING;
+        boolean waiting = mode == Mode.WAITING;
         mode = Mode.PREVIEW;
+        recoveryBaseline = null;
         main.removeCallbacks(endWait);
         setControlState();
-        status.setText(wasFollowing ? "已停止跟随" : "已取消等待");
+        status.setText(waiting ? "已取消等待" : "已停止跟随");
         if (wasFollowing) listener.onHold();
     }
 

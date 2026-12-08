@@ -63,7 +63,7 @@ public class VisionPanelTest {
         }
     }
 
-    @Test public void followsWithDefaultsAndHoldsWhenFramesExpire() {
+    @Test public void briefLossHoldsOnceAndTwoFreshFramesResumeWithoutAnotherTap() {
         Activity a = Robolectric.buildActivity(Activity.class).setup().get();
         VisionPanel.Listener listener = mock(VisionPanel.Listener.class);
         when(listener.canFollow()).thenReturn(true);
@@ -75,7 +75,49 @@ public class VisionPanelTest {
         verify(listener,atLeastOnce()).onPose(any(float[].class),eq(true));
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(VisionPanel.TRACK_TIMEOUT_MS+10));
         verify(listener).onHold();
-        assertNotNull(button(panel,"开始跟随"));
+        assertNotNull(button(panel,"停止跟随"));
+        assertTrue(status(panel).contains("已保持"));
+        clearInvocations(listener);
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(170));
+        long now = SystemClock.elapsedRealtime();
+        panel.onReading(new VisionMapper.Reading(FIST,true),now-400,true);
+        panel.onReading(new VisionMapper.Reading(OPEN,true),now,true);
+        verify(listener,never()).onPose(any(float[].class),eq(true));
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(30));
+        panel.onReading(new VisionMapper.Reading(OPEN,true),SystemClock.elapsedRealtime(),true);
+        verify(listener).onPose(any(float[].class),eq(true));
+        verify(listener,never()).onHold();
+        assertTrue(status(panel).contains("正在跟随"));
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(800));
+        samples(panel,FIST);
+        verify(listener).onHold();
+        assertTrue(status(panel).contains("正在跟随"));
+        panel.stop();
+    }
+
+    @Test public void regularFreshButDelayedInferenceDoesNotRepeatedlyTriggerAHold() {
+        checkCadence(240,200);
+    }
+
+    @Test public void freshFramesAtTwoPerSecondKeepFollowingUntilTheStreamActuallyStops() {
+        checkCadence(500,90);
+    }
+
+    private void checkCadence(long interval,long latency) {
+        Activity a = Robolectric.buildActivity(Activity.class).setup().get();
+        VisionPanel.Listener listener = mock(VisionPanel.Listener.class);
+        when(listener.canFollow()).thenReturn(true);
+        VisionPanel panel = openPanel(a,listener);
+        button(panel,"开始跟随").performClick();
+        for (int frame=0; frame<12; frame++) {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(interval));
+            panel.onReading(new VisionMapper.Reading(FIST,true),SystemClock.elapsedRealtime()-latency,true);
+        }
+        verify(listener,times(11)).onPose(any(float[].class),eq(true));
+        verify(listener,never()).onHold();
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(660));
+        verify(listener).onHold();
+        assertNotNull(button(panel,"停止跟随"));
         panel.stop();
     }
 
@@ -159,7 +201,7 @@ public class VisionPanelTest {
         panel.stop();
     }
 
-    @Test public void aPressNearExpiryUsesOnlyANewCaptureAndNeverAutomaticallyRestartsAfterLoss() {
+    @Test public void aPressNeedsANewCaptureAndAProlongedLossRequiresAnotherPress() {
         Activity a = Robolectric.buildActivity(Activity.class).setup().get();
         VisionPanel.Listener listener = mock(VisionPanel.Listener.class);
         when(listener.canFollow()).thenReturn(true);
@@ -174,10 +216,27 @@ public class VisionPanelTest {
         assertFalse(status(panel).contains("已识别右手"));
         samples(panel, FIST);
         assertNotNull(button(panel,"停止跟随"));
-        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(VisionPanel.TRACK_TIMEOUT_MS+1));
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(3001));
+        assertTrue(status(panel).contains("已停止"));
         verify(listener).onHold();
         clearInvocations(listener);
         samples(panel, OPEN);
+        assertNotNull(button(panel,"开始跟随"));
+        verify(listener,never()).onPose(any(float[].class),eq(true));
+        panel.stop();
+    }
+
+    @Test public void aManualStopDuringRecoveryCannotRearmFromCameraFrames() {
+        Activity a = Robolectric.buildActivity(Activity.class).setup().get();
+        VisionPanel.Listener listener = mock(VisionPanel.Listener.class);
+        when(listener.canFollow()).thenReturn(true);
+        VisionPanel panel = openPanel(a,listener);
+        button(panel,"开始跟随").performClick();
+        samples(panel,FIST);
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500));
+        button(panel,"停止跟随").performClick();
+        clearInvocations(listener);
+        samples(panel,OPEN);
         assertNotNull(button(panel,"开始跟随"));
         verify(listener,never()).onPose(any(float[].class),eq(true));
         panel.stop();
