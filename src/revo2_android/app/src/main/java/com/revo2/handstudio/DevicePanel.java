@@ -30,7 +30,7 @@ final class DevicePanel {
     private HandConnection.State previous;
     private String previousMessage;
 
-    DevicePanel(MainActivity activity){
+    DevicePanel(MainActivity activity,LinearLayout tools){
         this.activity=activity;s=activity.style;
         prefs=activity.getSharedPreferences("endpoint",Context.MODE_PRIVATE);
         view=s.column();
@@ -38,7 +38,7 @@ final class DevicePanel {
         s.add(view,s.modelStage("Revo 2","右手  /  六轴",image),0);
         setup=s.card();
         s.add(setup,s.text("配置机器人",20,s.ink,true),0);
-        hint=s.text("电脑和手机连接同一 Wi-Fi，在桌面工作台的设备页点「分享给手机」。",15,s.secondary,false);
+        hint=s.text("将本机和电脑接入同一 Wi-Fi，在桌面工作台的设备页点「分享给手机」。",15,s.secondary,false);
         s.add(setup,hint,6);
         discover=s.button("一键配置",this::find);s.add(setup,discover,14);
         openFile=s.button("导入配置文件",()->pick(PICK_PROFILE));s.add(setup,openFile,6);
@@ -66,7 +66,11 @@ final class DevicePanel {
         status=s.text("",15,s.secondary,false);status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         s.add(view,status,8);
         s.add(view,setup,14);s.add(view,manual,10);
-        AppUpdates.add(activity,view);
+        LinearLayout help=s.card();
+        s.add(help,s.text("连接凭据",19,s.ink,true),0);
+        s.add(help,s.text("电脑使用 Windows 已配置的 SSH 登录方式。一键配置会填入地址、账号和端口。在本机连接时，请输入机器人密码或选择已获授权的登录密钥。",15,s.secondary,false),8);
+        s.add(tools,help,12);
+        AppUpdates.add(activity,tools);
         configured=prefs.getBoolean("configured",false);
         if(configured)hint.setText("已载入上次的设备配置。更换机器人时可重新查找。");
         layout();

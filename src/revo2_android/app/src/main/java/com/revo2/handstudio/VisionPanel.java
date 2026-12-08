@@ -72,6 +72,7 @@ public final class VisionPanel extends LinearLayout {
     static final long RECOVERY_MS = 3000;
     private enum Mode { PREVIEW, WAITING, FOLLOWING, RECOVERING }
     private final PreviewView picture;
+    private final FrameLayout stage;
     private final Landmarks overlay;
     private final Runnable clearOverlay, fadeOverlay;
 
@@ -128,6 +129,10 @@ public final class VisionPanel extends LinearLayout {
     private double[] recoveryBaseline;
 
     public VisionPanel(Activity activity, Listener listener) {
+        this(activity,listener,null);
+    }
+
+    VisionPanel(Activity activity, Listener listener, LinearLayout controlsPane) {
         super(activity);
         this.activity = activity;
         this.listener = listener;
@@ -137,7 +142,7 @@ public final class VisionPanel extends LinearLayout {
         loadCalibration();
         setOrientation(VERTICAL);
 
-        FrameLayout stage = new FrameLayout(activity);
+        stage = new FrameLayout(activity);
         s.surface(stage, StudioStyle.STAGE, 20, false);
         stage.setClipToOutline(true);
         HandDiagram guide = new HandDiagram(activity,true);
@@ -163,8 +168,9 @@ public final class VisionPanel extends LinearLayout {
         addView(stage, new LayoutParams(LayoutParams.MATCH_PARENT, s.dp(228)));
 
         LinearLayout devices = s.card();
-        s.add(this, devices, 10);
-        TextView cameraTitle = s.text("手机摄像头", 18, s.ink, true);
+        LinearLayout settings = controlsPane == null ? this : controlsPane;
+        s.add(settings, devices, 10);
+        TextView cameraTitle = s.text("本机摄像头", 18, s.ink, true);
         s.add(devices, cameraTitle, 0);
         LinearLayout controls = s.row();
         s.add(devices, controls, 8);
@@ -180,7 +186,7 @@ public final class VisionPanel extends LinearLayout {
         followButton = s.button("开始跟随", this::toggleFollow);
         s.add(devices, followButton, 8);
         LinearLayout teaching = s.card();
-        s.add(this, teaching, 10);
+        s.add(settings, teaching, 10);
         s.add(teaching, s.text("个人校准（可选）", 18, s.ink, true), 0);
         calibrationHint = s.text("", 15, s.secondary, false);
         s.add(teaching, calibrationHint, 5);
@@ -188,6 +194,10 @@ public final class VisionPanel extends LinearLayout {
         s.add(teaching, calibrationButton, 9);
         refreshLenses();
         setControlState();
+    }
+
+    void expandPreview(boolean wide) {
+        stage.setLayoutParams(new LayoutParams(LayoutParams.MATCH_PARENT,s.dp(wide?360:228)));
     }
 
     private void setControlState() {

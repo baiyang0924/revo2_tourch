@@ -11,7 +11,6 @@ import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
-import android.widget.FrameLayout;
 
 final class StudioStyle {
     final Context context;
@@ -96,19 +95,32 @@ final class StudioStyle {
         return box;
     }
 
-    FrameLayout modelStage(String title,String note,HandDiagram hand) {
-        FrameLayout box=new FrameLayout(context);
-        GradientDrawable bg=new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[]{0xff172344,0xff2a3c7c,0xff445caa});
-        bg.setCornerRadius(dp(22)); box.setBackground(bg);box.setClipToOutline(true);
-        LinearLayout split=row(); padding(split,18,10); box.addView(split,new FrameLayout.LayoutParams(MATCH,WRAP,Gravity.CENTER));
-        LinearLayout words=column();
-        TextView heading=text(title,22,0xfffafaff,true);
-        add(words,heading,0);add(words,text(note,14,0xffd5dfff,false),5);
-        split.addView(words,new LinearLayout.LayoutParams(0,WRAP,.9f));
-        split.addView(hand,new LinearLayout.LayoutParams(0,dp(144),1.15f));
-        box.setMinimumHeight(dp(168));
-        return box;
+    ModelStage modelStage(String title,String note,HandDiagram hand) {
+        return new ModelStage(title,note,hand);
+    }
+
+    final class ModelStage extends LinearLayout {
+        private final LinearLayout words;
+        private final HandDiagram diagram;
+        ModelStage(String title,String note,HandDiagram hand){
+            super(context);
+            diagram=hand;
+            GradientDrawable bg=new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                    new int[]{0xff172344,0xff2a3c7c,0xff445caa});
+            bg.setCornerRadius(dp(22));setBackground(bg);setClipToOutline(true);
+            setGravity(Gravity.CENTER_VERTICAL);padding(this,18,12);
+            words=column();
+            add(words,text(title,22,0xfffafaff,true),0);
+            add(words,text(note,14,0xffd5dfff,false),5);
+            addView(words);addView(hand);
+            expand(false);
+        }
+
+        void expand(boolean wide){
+            setOrientation(wide?VERTICAL:HORIZONTAL);
+            words.setLayoutParams(wide?new LayoutParams(MATCH,WRAP):new LayoutParams(0,WRAP,.9f));
+            diagram.setLayoutParams(wide?new LayoutParams(MATCH,dp(236)):new LayoutParams(0,dp(144),1.15f));
+        }
     }
 
     void segment(Button b,boolean selected){

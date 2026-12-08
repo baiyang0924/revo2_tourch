@@ -76,6 +76,95 @@ public class MainActivityTest {
                 AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.getId(), args));
     }
 
+    private WorkbenchLayout resize(int width,int height){
+        WorkbenchLayout layout=ReflectionHelpers.getField(app,"workspace");
+        int w=app.style.dp(width),h=app.style.dp(height);
+        layout.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.EXACTLY));
+        layout.layout(0,0,w,h);
+        return layout;
+    }
+
+    @Test public void tabletControlsReflowWithoutLosingDraftOrSendingMotorCommands(){
+        WorkbenchLayout layout=resize(1280,800);
+        assertTrue(layout.split);
+        assertEquals(android.widget.LinearLayout.VERTICAL,layout.nav.getOrientation());
+        assertTrue(layout.mainScroll.getRight()<=layout.sideScroll.getLeft());
+        require(layout.primary,"手势预览").performClick();
+        SeekBar index=(SeekBar)require(layout.secondary,"食指目标百分比");
+        setAxis(index,61);
+        resize(800,1200);
+        assertTrue(layout.split);
+        resize(640,940);
+        assertTrue(layout.rail);
+        assertFalse(layout.split);
+        resize(412,850);
+        assertFalse(layout.rail);
+        assertSame(index,require(layout.mainScroll,"食指目标百分比"));
+        resize(1280,800);
+        assertEquals(61,index.getProgress());
+        assertTrue(require(layout.primary,"手势预览").isSelected());
+        verify(connection,never()).setAxis(anyInt(),anyDouble());
+        verify(connection,never()).setPose(any());
+    }
+
+    @Test public void tabletGestureDetailAndLiveCameraSurviveWindowResizes(){
+        WorkbenchLayout layout=resize(1280,800);
+        require(root,"手势").performClick();
+        GestureBook.Gesture first=app.book.builtin.stream().filter(g->g.frames.size()==1).findFirst().get();
+        View tile=require(layout.primary,first.name);
+        while(!tile.isClickable())tile=(View)tile.getParent();
+        tile.performClick();
+        assertTrue(tile.isSelected());
+        assertTrue(require(layout.secondary,"预览完整手势").isShown());
+        assertTrue(layout.mainScroll.isShown());
+        resize(412,850);
+        assertFalse(layout.mainScroll.isShown());
+        assertTrue(require(layout.secondary,"预览完整手势").isShown());
+        resize(1024,720);
+        assertTrue(layout.mainScroll.isShown());
+        require(root,"视觉").performClick();
+        VisionPanel panel=ReflectionHelpers.getField(app,"vision");
+        TeachingCamera camera=mock(TeachingCamera.class);
+        ReflectionHelpers.setField(panel,"camera",camera);
+        require(layout.secondary,"开始跟随");
+        resize(412,850);
+        resize(1120,720);
+        assertSame(panel,ReflectionHelpers.getField(app,"vision"));
+        verify(camera,never()).stop();
+        require(root,"设备").performClick();
+        verify(camera).stop();
+        require(layout.secondary,"检查更新");
+        require(layout.primary,"手动设置").performClick();
+        EditText address=layout.primary.findViewById(require(layout.primary,"机器人地址").getLabelFor());
+        address.setText("192.0.2.11");
+        resize(420,850);
+        assertEquals("192.0.2.11",address.getText().toString());
+    }
+
+    @Test public void tabletEditorShowsThePoseBesideItsControlsAndKeepsEditsWhenNarrowed(){
+        resize(1280,800);
+        require(root,"用当前姿态新建手势").performClick();
+        AlertDialog dialog=ShadowAlertDialog.getLatestAlertDialog();
+        View dialogRoot=dialog.getWindow().getDecorView();
+        EditText name=(EditText)require(dialogRoot,"手势名称");
+        android.widget.LinearLayout box=(android.widget.LinearLayout)name.getParent();
+        android.widget.ScrollView inputs=(android.widget.ScrollView)box.getParent();
+        android.widget.LinearLayout editor=(android.widget.LinearLayout)inputs.getParent();
+        int height=View.MeasureSpec.makeMeasureSpec(app.style.dp(600),View.MeasureSpec.AT_MOST);
+        editor.measure(View.MeasureSpec.makeMeasureSpec(app.style.dp(900),View.MeasureSpec.EXACTLY),height);
+        assertEquals(android.widget.LinearLayout.HORIZONTAL,editor.getOrientation());
+        assertTrue(editor.getChildAt(0).getMeasuredHeight()>=app.style.dp(200));
+        name.setText("平板姿态");
+        setAxis((SeekBar)require(editor,"中指目标百分比"),47);
+        require(editor,"添加当前姿态").performClick();
+        editor.measure(View.MeasureSpec.makeMeasureSpec(app.style.dp(400),View.MeasureSpec.EXACTLY),height);
+        assertEquals(android.widget.LinearLayout.VERTICAL,editor.getOrientation());
+        assertEquals("平板姿态",name.getText().toString());
+        assertEquals(47,((SeekBar)require(editor,"中指目标百分比")).getProgress());
+        dialog.dismiss();
+    }
+
     @Test public void offlineHomeCanReachConnectionFormWithoutArming() {
         View connect = require(root, "连接机器人");
         assertTrue(connect.getMinimumHeight() >= app.style.dp(48));

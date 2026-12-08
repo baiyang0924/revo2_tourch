@@ -31,27 +31,35 @@ final class GestureEditor {
         activity=host; s=host.style; pose=current.clone();
         id=original!=null && original.custom ? original.id : null;
         if(original!=null) frames.addAll(original.frames);
-        LinearLayout editor=s.column();
         LinearLayout box=s.column(); s.padding(box,16,8);
         ScrollView scroll=new ScrollView(host); scroll.addView(box);
+        image=new HandDiagram(host,true);
+        LinearLayout editor=new LinearLayout(host){
+            @Override protected void onMeasure(int width,int height){
+                boolean split=MeasureSpec.getSize(width)>=s.dp(620*Math.max(1,getResources().getConfiguration().fontScale));
+                int previewHeight=Math.max(s.dp(52),Math.min(s.dp(130),MeasureSpec.getSize(height)/5));
+                if((getOrientation()==HORIZONTAL)!=split || image.getLayoutParams().height!=(split?-1:previewHeight)){
+                    setOrientation(split?HORIZONTAL:VERTICAL);
+                    LayoutParams diagram=split?new LayoutParams(0,-1,.8f):new LayoutParams(-1,previewHeight);
+                    diagram.setMargins(s.dp(16),0,s.dp(split?0:16),0);
+                    image.setLayoutParams(diagram);
+                    scroll.setLayoutParams(split?new LayoutParams(0,-2,1):new LayoutParams(-1,-2));
+                }
+                super.onMeasure(width,height);
+            }
+        };
+        editor.setOrientation(LinearLayout.VERTICAL);
         dialog=new AlertDialog.Builder(host).setTitle(original==null?"新建手势":"编辑手势")
                 .setView(editor).setNegativeButton("取消",null).setPositiveButton("保存",null).create();
         name=new EditText(host);
         name.setSingleLine(); name.setHint("手势名称"); name.setContentDescription("手势名称");
         if(original!=null) name.setText(original.name+(original.custom?"":" · 副本"));
         s.add(box,name,0);
-        image=new HandDiagram(host,true);
         s.surface(image,StudioStyle.STAGE,14,false); image.setClipToOutline(true); image.pose(pose);
         LinearLayout.LayoutParams diagramSize=new LinearLayout.LayoutParams(-1,s.dp(110));
         diagramSize.setMargins(s.dp(16),0,s.dp(16),0);
         editor.addView(image,diagramSize);
         editor.addView(scroll,new LinearLayout.LayoutParams(-1,-2));
-        editor.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
-            int height=Math.max(s.dp(52),Math.min(s.dp(130),(b-t)/5));
-            if(height!=image.getLayoutParams().height){
-                ViewGroup.LayoutParams size=image.getLayoutParams();size.height=height;image.setLayoutParams(size);
-            }
-        });
         picker=new Spinner(host,Spinner.MODE_DROPDOWN);
         picker.setContentDescription("选择要编辑的关键帧");
         picker.setMinimumHeight(s.dp(48)); s.add(box,picker,4);
@@ -100,7 +108,20 @@ final class GestureEditor {
         updateList(0);
         box.setFocusableInTouchMode(true);box.requestFocus();
         dialog.show();
+        View window=host.findViewById(android.R.id.content);
+        View.OnLayoutChangeListener resize=(v,l,t,r,b,ol,ot,or,ob)->{
+            if(r-l!=or-ol)sizeWindow(r-l);
+        };
+        sizeWindow(window.getWidth());
+        window.addOnLayoutChangeListener(resize);
+        dialog.setOnDismissListener(d->window.removeOnLayoutChangeListener(resize));
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> save());
+    }
+
+    private void sizeWindow(int width){
+        if(width<=0)return;
+        int dialogWidth=width>=s.dp(600)?Math.min(s.dp(980),width-s.dp(48)):ViewGroup.LayoutParams.WRAP_CONTENT;
+        dialog.getWindow().setLayout(dialogWidth,ViewGroup.LayoutParams.WRAP_CONTENT);
     }
 
     private void select(int i) {
