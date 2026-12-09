@@ -5,7 +5,7 @@ import time
 import tkinter as tk
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from robot_bridge import Session, TouchMonitor, HandAdapter
 from force_panel import ForcePanel
@@ -40,7 +40,9 @@ class TouchFixture:
         self.requests.append((fn,address,count))
         if not self.reply:
             return
-        if fn == 16:
+        if fn == 6:
+            frame=struct.pack('>BBHH',127,fn,address,count)
+        elif fn == 16:
             if address==6000:
                 self.units=1
             else:
@@ -49,8 +51,9 @@ class TouchFixture:
         else:
             if address==4225 and self.advance_sequence:
                 self.sequence=(self.sequence+1)%256
+            flags = self.flags if isinstance(self.flags,list) else [self.flags]*5
             data={970:[self.vendor],4000:self.enabled,6130:self.enabled,6000:[self.units],
-                  4200:self.words,4225:[self.sequence*256+self.flags]*5,
+                  4200:self.words,4225:[self.sequence*256+flag for flag in flags],
                   6010:[100]*9+[0]*9+[50]*9,6037:[0]*9+[25]*9}[address]
             frame=struct.pack('>BBB',127,fn,count*2)+struct.pack('>%dH'%count,*data)
         # The CAN adapter independently checks CRC, address and payload length before accept().
@@ -65,6 +68,111 @@ class TouchFixture:
 
 
 class TouchTests(unittest.TestCase):
+    def test_partial_trigger_timeouts_allow_limited_control_of_healthy_fingers(self):
+        f=TouchFixture()
+        f.flags=[4,4,0,4,0]
+        f.ticks(20)
+        report=f.touch.report()
+        self.assertEqual(report['display_forces'],[0.]*5)
+        self.assertEqual(report['finger_status'],['触发超时','触发超时','正常','触发超时','正常'])
+        self.assertEqual(report['calibration_fingers'],[0,1,3])
+        self.assertEqual(report['forces'],[None,None,0.,None,0.])
+        f.session.handle(dict(command='grip_limit',newtons=1.8))
+        self.assertTrue(f.events[-1]['ok'])
+        self.assertFalse(f.writes)
+        self.assertEqual(f.touch.bounded_target([75.]*6,[20.]*6),[20.,20.,20.,75.,20.,75.])
+        self.assertEqual(f.touch.bounded_target([0.]*6,[20.]*6),[0.]*6)
+        f.ticks(10,[60.]*6)
+        self.assertEqual([value > 0 for value in f.writes[-1]],[False,False,False,True,False,True])
+        f.now+=1
+        self.assertEqual(f.touch.report()['display_forces'],[None]*5)
+        self.assertFalse(f.touch.set_limit(3))
+        self.assertEqual(f.touch.limit,1.8)
+
+    def test_single_finger_baseline_requires_fresh_alarm_and_two_seconds_of_rest(self):
+        f=TouchFixture()
+        f.flags=[4,0,1,4,2]
+        f.ticks(20)
+        for invalid in (True, -1, 5, '3', None, 1, 2, 4):
+            self.assertFalse(f.touch.calibrate_finger(invalid))
+        f.session.handle(dict(command='calibrate_touch',finger=3))
+        self.assertTrue(f.events[-1]['ok'])
+        f.ticks(1)
+        self.assertEqual([r for r in f.requests if r[0] in (6,16)],[(6,4013,1)])
+        request_count=len(f.requests)
+        f.session.handle(dict(command='set_pose',pose=[100.]*6,version=1))
+        self.assertTrue(f.session.awaiting_stop)
+        f.session.handle(dict(command='stop'))
+        f.ticks(98)
+        self.assertFalse(f.writes)
+        self.assertEqual(len(f.requests),request_count)
+        self.assertFalse(f.touch.calibrate_finger(0))
+        self.assertTrue(f.touch.report()['calibrating'])
+        self.assertEqual(f.touch.report()['display_forces'],[None]*5)
+        f.flags[3]=0
+        f.ticks(12)
+        f.session.handle(dict(command='set_pose',pose=[100.]*6,version=1))
+        f.ticks(1)
+        self.assertFalse(f.writes)
+        self.assertEqual(f.touch.report()['forces'],[None,0.,None,0.,None])
+        self.assertEqual(f.touch.report()['calibration_fingers'],[0])
+
+    def test_missing_or_wrong_baseline_echo_does_not_retry_or_show_old_data(self):
+        f=TouchFixture()
+        f.flags=4
+        f.ticks(15)
+        f.reply=False
+        self.assertTrue(f.touch.calibrate_finger(1))
+        f.ticks(1)
+        self.assertFalse(f.touch.accept(bytes.fromhex('7f 06 0f aa 00 01 00 00')))
+        f.ticks(15)
+        self.assertIn('未获确认',f.touch.report()['note'])
+        self.assertTrue(f.touch.report()['calibrating'])
+        self.assertFalse(f.touch.calibrate_finger(1))
+        f.ticks(110)
+        self.assertEqual([r for r in f.requests if r[0] in (6,16)],[(6,4011,1)])
+        self.assertEqual(f.touch.report()['display_forces'],[None]*5)
+        self.assertFalse(f.writes)
+
+    def test_alarm_panel_exposes_read_only_reference_and_requires_confirmation(self):
+        root=tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        client=Mock()
+        client.arm_pending=False
+        client.gate.recovery_id=None
+        client.gate.armed=True
+        panel=ForcePanel(client,tk.Frame(root),tk.Frame(root),desktop)
+        f=TouchFixture()
+        f.flags=[4,4,0,4,0]
+        f.ticks(20)
+        panel.update(f.touch.report())
+        self.assertEqual([v.get() for v in panel.values],['0.00*','0.00*','0.00','0.00*','0.00'])
+        self.assertEqual(str(panel.apply['state']),'normal')
+        self.assertEqual(panel.enable.cget('text'),'触觉测量已开启')
+        button=panel.calibrate_buttons[1]
+        self.assertTrue(button.instate(['disabled']))
+        client.gate.armed=False
+        panel.update(f.touch.report())
+        self.assertTrue(button.instate(['!disabled']))
+        with patch('force_panel.messagebox.askyesno',return_value=False):
+            button.invoke()
+        client.transport.configure_touch.assert_not_called()
+        with patch('force_panel.messagebox.askyesno',return_value=True):
+            button.invoke()
+        client.transport.configure_touch.assert_called_once_with('calibrate_touch',finger=1)
+        self.assertTrue(panel.calibrating)
+        panel.update(dict(type='touch_setting',command='calibrate_touch',ok=True))
+        f.touch.calibrate_finger(1)
+        f.ticks(1)
+        panel.update(f.touch.report())
+        self.assertTrue(panel.calibrating)
+        f.flags[1]=0
+        f.ticks(112)
+        panel.update(f.touch.report())
+        self.assertFalse(panel.calibrating)
+        self.assertIn('食指复测结果：正常',panel.result.get())
+
     def test_can_payload_matching_leaves_position_ack_and_bad_crc_out_of_touch(self):
         hand=HandAdapter()
         sent=[]

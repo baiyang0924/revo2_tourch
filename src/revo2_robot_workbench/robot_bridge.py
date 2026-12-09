@@ -5,6 +5,7 @@ Only right-hand bus 6 / device 127 is exposed. The existing, verified
 ~/grasp/hand_canfd.py supplies the CAN-FD encoder and ROS message plumbing.
 The desktop --touch option polls the five fingers on the same bus. Only an
 explicit enable_touch requests sensor switches and calibrated pressure units.
+An explicit calibrate_touch can reset one unloaded capacitive fingertip's baseline.
 
 Protocol reference: https://www.brainco-hz.com/docs/revolimb-hand/revo2/modbus_pro.html
 The application uses Aux,Flex,index,middle,ring,pinky. Register 1010 position /
@@ -181,6 +182,7 @@ class TouchMonitor:
         self.next_poll = self.next_config = 0
         self.first = None
         self.values = [None] * 5
+        self.flags = [0] * 5
         self.stamp = -math.inf
         self.sequences = [None] * 5
         self.updated = [-math.inf] * 5
@@ -188,8 +190,15 @@ class TouchMonitor:
         self.limit = None
         self.ceilings = [None] * 6
         self.configuring = False
+        self.baseline_finger = None
+        self.settle_until = -math.inf
+
+    def calibration_busy(self):
+        return self.baseline_finger is not None or self.clock() < self.settle_until
 
     def request_spec(self):
+        if self.phase == 'baseline':
+            return (6, 4010 + self.baseline_finger, 1)
         switch = 4000 if self.vendor == 1 else 6130
         return {
             'vendor': (3, 970, 1), 'switches': (3, switch, 5), 'units': (3, 6000, 1),
@@ -212,15 +221,37 @@ class TouchMonitor:
         self.send(fn, address, count)
 
     def failed(self, message):
+        if self.baseline_finger is not None:
+            # A missing echo does not establish whether the sensor performed the write.
+            self.settle_until = self.clock() + 2
+            self.baseline_finger = None
+            message = '校准未获确认，待稳定后重新读取状态'
         self.pending = self.first = None
         self.configuring = False
         self.values = [None] * 5
         self.phase = 'vendor' if self.vendor is None else 'switches'
         self.note = message
-        self.next_poll = self.clock() + .5
+        self.next_poll = max(self.clock() + .5, self.settle_until)
+
+    def calibrate_finger(self, finger):
+        if (self.vendor != 1 or self.configuring or self.calibration_busy()
+                or type(finger) is not int or finger not in range(5)
+                or self.display_values()[finger] is None or self.flags[finger] != 4):
+            return False
+        if self.pending and (self.pending[0], self.pending[2]) == (3, 1):
+            self.late_single_read = True
+        self.pending = self.first = None
+        self.baseline_finger = finger
+        self.sequences[finger] = None
+        self.updated[finger] = -math.inf
+        self.values = [None] * 5
+        self.phase = 'baseline'
+        self.next_poll = 0
+        self.note = '正在校准指尖，请保持空载'
+        return True
 
     def enable(self):
-        if self.vendor not in (1, 2) or self.configuring:
+        if self.vendor not in (1, 2) or self.configuring or self.calibration_busy():
             return False
         # A pending sample is read-only. A write echoes its own address and count.
         if self.pending and (self.pending[0],self.pending[2]) == (3,1):
@@ -245,9 +276,13 @@ class TouchMonitor:
             return True
         if data[1] != fn:
             return False
-        if fn == 16:
+        if fn in (6, 16):
             if len(data) != 8 or data[2:6] != struct.pack('>HH', address, count):
                 return False
+            if self.phase == 'baseline':
+                self.baseline_finger = None
+                self.settle_until = self.next_poll = now + 2
+                self.note = '校准已确认，请保持空载两秒，随后自动复测'
             self.phase = 'enable' if self.phase == 'calibrate_units' else 'switches'
         else:
             if len(data) != 5 + count*2 or data[2] != count*2:
@@ -265,6 +300,10 @@ class TouchMonitor:
                 return
             self.phase = 'switches'
         elif self.phase == 'switches':
+            for i, word in enumerate(words):
+                if self.switches[i] != (word == 1):
+                    self.sequences[i] = None
+                    self.updated[i] = -math.inf
             self.switches = [w == 1 for w in words]
             self.values = [v if enabled else None for v,enabled in zip(self.values,self.switches)]
             if self.vendor == 2:
@@ -286,8 +325,8 @@ class TouchMonitor:
                     if self.sequences[i] is not None and seq != self.sequences[i]:
                         self.updated[i] = self.stamp
                     self.sequences[i] = seq
-                    valid = not (word & 0xff) and now-self.updated[i] < self.FRESH and first[3*i] <= 2500
-                    values.append(first[3*i] / 100 if valid else None)
+                    self.flags[i] = word & 0xff
+                    values.append(first[3*i] / 100 if first[3*i] <= 2500 else None)
             else:
                 # Read the documented nine calibrated pads per finger, in gram-force.
                 pads = first + words
@@ -296,7 +335,8 @@ class TouchMonitor:
                     finger = pads[i*9:i*9+9]
                     values.append(sum(finger)*.00980665 if 65535 not in finger else None)
             self.values = [v if enabled else None for v, enabled in zip(values,self.switches)]
-            self.note = '实时采样' if all(v is not None for v in self.values) else '部分指尖关闭、异常或未更新'
+            count = sum(v is not None for v in self.fresh_values())
+            self.note = f'{count}/5 指可用于握力限制'
             self.phase = 'switches' if now >= self.next_config else self.first_phase()
             self.next_poll = now + .04
             self.first = None
@@ -315,21 +355,55 @@ class TouchMonitor:
             self.phase = 'switches'
             self.next_poll = self.next_config
 
+    def display_values(self):
+        now = self.clock()
+        if now - self.stamp >= self.FRESH or self.calibration_busy():
+            return [None] * 5
+        return [v if self.vendor != 1 or now - self.updated[i] < self.FRESH else None
+                for i, v in enumerate(self.values)]
+
     def fresh_values(self):
-        return self.values if self.clock()-self.stamp < self.FRESH else [None]*5
+        return [None if self.vendor == 1 and self.flags[i] else v
+                for i, v in enumerate(self.display_values())]
+
+    def finger_status(self, i):
+        if self.calibration_busy():
+            return '校准中，等待复测'
+        if self.vendor not in (1, 2) or (self.stamp == -math.inf and self.phase in ('vendor','switches')):
+            return '等待读取'
+        if not self.switches[i]:
+            return '测量已关闭'
+        if self.vendor == 2 and not self.calibrated:
+            return '等待标定单位'
+        now = self.clock()
+        if now-self.stamp >= self.FRESH or (self.vendor == 1 and now-self.updated[i] >= self.FRESH):
+            return '等待新数据'
+        if self.vendor == 1 and self.flags[i]:
+            flags = self.flags[i]
+            names = [name for bit,name in ((1,'原始值异常'),(2,'原始值未更新'),(4,'触发超时')) if flags & bit]
+            if flags & ~7:
+                names.append(f'状态 0x{flags:02X}')
+            return '、'.join(names)
+        return '读数无效' if self.values[i] is None else '正常'
 
     def report(self):
+        display = self.display_values()
         return dict(type='touch', vendor=self.vendor, forces=self.fresh_values(), unit='N',
+                    display_forces=display, finger_status=[self.finger_status(i) for i in range(5)],
+                    calibration_fingers=[i for i,v in enumerate(display)
+                                         if self.vendor == 1 and self.flags[i] == 4 and v is not None],
+                    calibrating=self.calibration_busy(), switches=self.switches[:],
                     note=self.note, limit=self.limit, blocked=[p is not None for p in self.ceilings],
-                    needs_enable=self.vendor in (1,2) and not self.configuring and
+                    needs_enable=self.vendor in (1,2) and not self.configuring and not self.calibration_busy() and
                     (not all(self.switches) or (self.vendor == 2 and not self.calibrated)))
 
     def set_limit(self, value):
         if value is not None and (type(value) not in (int,float) or not .1 <= value <= 25
-                                  or None in self.fresh_values()):
+                                  or not any(v is not None for v in self.fresh_values())):
             return False
         self.limit = value
-        self.ceilings = [None] * 6
+        if value is None:
+            self.ceilings = [None] * 6
         return True
 
     def bounded_target(self, requested, position):
@@ -453,7 +527,11 @@ class HandAdapter:
         if (self.ros.bus,self.ros.device_id) != (BUS,DEVICE):
             raise RuntimeError("Unexpected tactile bus/device")
         payload = struct.pack('>HH', address, count)
-        if function == 16:
+        if function == 6:
+            # FC06 echoes address and value. Only value 1 on the selected baseline register is valid.
+            if self.touch.phase != 'baseline' or not 4010 <= address <= 4014 or count != 1:
+                raise ValueError("Unexpected single-register tactile write")
+        elif function == 16:
             if (address,count) not in ((4000,5),(6130,5),(6000,1)):
                 raise ValueError("Unexpected tactile configuration write")
             payload += bytes([count*2]) + struct.pack('>H',1)*count
@@ -568,7 +646,7 @@ class Session:
             raise ValueError("Expected JSON object")
         command = message.get("command")
         request_id = message.get("id")
-        if command not in {"set_pose", "read_positions", "stop", "ping", "close", "grip_limit", "enable_touch"}:
+        if command not in {"set_pose", "read_positions", "stop", "ping", "close", "grip_limit", "enable_touch", "calibrate_touch"}:
             raise ValueError("Unknown command")
         now = self.clock()
         self.last_command = now
@@ -577,13 +655,15 @@ class Session:
         if command == "close":
             self.cancel()
             self.closed = True
-        elif command in ("grip_limit","enable_touch"):
+        elif command in ("grip_limit","enable_touch","calibrate_touch"):
             ok = False
             if self.touch and self.target is None and not self.awaiting_stop and self.pending_read is None:
                 if command == 'grip_limit' and 'newtons' in message:
                     ok = self.touch.set_limit(message['newtons'])
                 elif command == 'enable_touch':
                     ok = self.touch.enable()
+                elif command == 'calibrate_touch':
+                    ok = self.touch.calibrate_finger(message.get('finger'))
             self.emit(dict(type='touch_setting', ok=ok, command=command))
             self.next_touch_report = 0
             return
@@ -610,6 +690,9 @@ class Session:
             if isinstance(version, bool) or not isinstance(version, int) or version < 0:
                 raise ValueError("Target version must be a nonnegative integer")
             received_at = now if received_at is None else received_at
+            if self.touch is not None and self.touch.calibration_busy() and not self.awaiting_stop:
+                self.target_version = max(self.target_version, version)
+                self.cancel('touch_calibration')
             if self.target is not None and now - self.last_source > SOURCE_TIMEOUT:
                 self.cancel("source_timeout")
             completed = self.target is None and version == self.target_version

@@ -157,7 +157,7 @@ class Transport:
         self._pose_version += 1
         self._cancelled_version = self._recovery_id = self._pose_version
         self._recovery_positions_ready = False
-        self._controls.clear()
+        self._discard_controls_locked()
         event = {"type": "motion_stopped", "reason": reason, "version": version,
                  "recovery_id": self._recovery_id, "message": "运动输入超时，已停止旧动作并正在读取六轴位置"}
         if applied is not None:
@@ -195,15 +195,26 @@ class Transport:
     def read_positions(self):
         self._control("read_positions")
 
-    def configure_touch(self, command, newtons=None):
-        if command not in ('grip_limit','enable_touch'):
+    def configure_touch(self, command, newtons=None, *, finger=None):
+        if command not in ('grip_limit','enable_touch','calibrate_touch'):
             raise ValueError('无效触觉操作')
+        if command == 'calibrate_touch' and (type(finger) is not int or finger not in range(5)):
+            raise ValueError('无效的校准手指')
+        data = {'newtons':newtons} if command == 'grip_limit' else {}
+        if command == 'calibrate_touch':
+            data = {'finger':finger}
         with self._mutex:
             if not self.connected or self._recovery_id is not None or self._pose is not None:
                 return False
-            self._controls.append((command, {'newtons':newtons} if command == 'grip_limit' else {}))
+            self._controls.append((command, data))
         self._wake.set()
         return True
+
+    def _discard_controls_locked(self):
+        cancelled = [cmd for cmd, _ in self._controls if cmd in ('grip_limit','enable_touch','calibrate_touch')]
+        self._controls.clear()
+        for cmd in cancelled:
+            self._emit(dict(type='touch_setting', command=cmd, ok=False))
 
     def stop(self):
         with self._mutex:
@@ -214,7 +225,7 @@ class Transport:
             self._pose = None
             self._pose_version += 1
             self._cancelled_version = self._pose_version
-            self._controls.clear()
+            self._discard_controls_locked()
             if self.connected:
                 self._controls.appendleft(("stop", None))
         self._wake.set()
@@ -395,7 +406,7 @@ class Transport:
                     if pose is not None and pose_version != self._pose_version:
                         continue
                     data = {"pose": pose, "version": pose_version} if pose is not None else {}
-                    if command in ('grip_limit','enable_touch'):
+                    if command in ('grip_limit','enable_touch','calibrate_touch'):
                         data = recovery_event
                     elif recovery_event is not None:
                         # Deliver the pause before sending its paired read;

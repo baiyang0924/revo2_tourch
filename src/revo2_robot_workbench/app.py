@@ -678,9 +678,13 @@ class App:
             text, bg, fg = '读取位置中…', '#ffedc2', '#644009'
         elif self.gate.armed:
             text, bg, fg = '已启用 · 关闭电机', '#15634e', '#ffffff'
+        elif getattr(getattr(self, 'force_panel', None), 'calibrating', False):
+            text, bg, fg = '指尖校准中…', '#ffedc2', '#644009'
         else:
             text, bg, fg = '启用电机', ACCENT, '#ffffff'
         enabled = self.gate.connected and not self.arm_pending and (not aligning or self.gate.armed)
+        if not self.gate.armed and getattr(getattr(self, 'force_panel', None), 'calibrating', False):
+            enabled = False
         self.arm_check.power_icon.configure(foreground=fg)
         self.arm_check.configure(
             text=text, state='normal' if enabled else 'disabled',
@@ -713,7 +717,7 @@ class App:
         if self.arm_pending or not self.gate.connected:
             return
         if enabled:
-            if self.gate.recovery_id is not None:
+            if self.gate.recovery_id is not None or getattr(getattr(self, 'force_panel', None), 'calibrating', False):
                 return
             self.clear_source()
             self.arm_pending = True
