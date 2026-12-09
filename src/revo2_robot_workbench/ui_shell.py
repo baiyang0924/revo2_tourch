@@ -6,6 +6,7 @@ only creates native Tk widgets and binds the existing application actions.
 import tkinter as tk
 from tkinter import ttk
 import time
+from force_panel import ForcePanel
 
 def install(m):
     # The voice console's paper / ink / indigo vocabulary translated into
@@ -30,7 +31,7 @@ def install(m):
         L(brand,'灵巧手工作台',12,FG,True).pack(anchor='w')
         L(brand,'HAND STUDIO',8,muted_nav).pack(anchor='w',pady=(2,0))
         L(rail,'工作空间',9,muted_nav,True).pack(anchor='w',padx=18,pady=(0,7))
-        for name,title in [('舞台演示','◈  动作工作台'),('手势编辑','▤  手势编辑'),('视觉手套','◎  视觉示教'),('连接与说明','▣  设备与日志')]:
+        for name,title in [('舞台演示','◈  动作工作台'),('手势编辑','▤  手势编辑'),('视觉手套','◎  视觉示教'),('握力与触觉','◉  握力与触觉'),('连接与说明','▣  设备与日志')]:
             b=tk.Button(rail,text=title,command=lambda n=name:self.show_page(n),anchor='w',bg=nav,fg=nav_text,activebackground='#ffffff',activeforeground=ACCENT,relief='flat',bd=0,padx=12,pady=9,cursor='hand2',font=('Microsoft YaHei UI',10),highlightthickness=1,highlightcolor=ACCENT)
             b.pack(fill='x',padx=9,pady=2);self.nav_buttons[name]=b
         foot=tk.Frame(rail,bg=nav);foot.pack(side='bottom',fill='x',padx=18,pady=22)
@@ -66,6 +67,7 @@ def install(m):
         for name in self.nav_buttons:self.pages[name]=tk.Frame(self.content,bg=BG)
         self._build_stage(self.pages['舞台演示']);self._build_editor(self.pages['手势编辑'])
         self._build_vision(self.pages['视觉手套']);self._build_connection(self.pages['连接与说明'])
+        self.force_panel=ForcePanel(self,self.pages['握力与触觉'],rail,m)
 
     def show_page(self,name):
         for n,p in self.pages.items():
@@ -233,6 +235,11 @@ def install(m):
         return next(((label,advice) for token,label,advice in checks if token in msg),('连接或设备会话异常','检查网络、机器人端驱动和设备状态'))
     def handle_transport(self,event):
         kind=event.get('type')
+        if kind in ('touch','touch_setting'):
+            if self.gate.connected:self.force_panel.update(event)
+            return
+        if kind in ('connecting','ready','disconnected','error') and hasattr(self,'force_panel'):
+            self.force_panel.reset('正在读取触觉型号' if kind=='ready' else '连接机器人后读取触觉数据')
         if kind in ('connecting','ready'):
             self._last_connection_diagnostic=None
         if kind=='error':
@@ -253,6 +260,7 @@ def install(m):
             self.mode_text.configure(text='●  '+self._last_connection_diagnostic[0]+' · 输出关闭',fg='#9b342d')
     original_tick=App.tick
     def tick(self):
+        if hasattr(self,'force_panel'):self.force_panel.expire()
         if not self.closing and hasattr(self,'source_text'):
             name='控制来源：'+str(self.gate.owner)
             if self.source_text.cget('text')!=name:self.source_text.configure(text=name)

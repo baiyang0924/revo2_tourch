@@ -195,6 +195,16 @@ class Transport:
     def read_positions(self):
         self._control("read_positions")
 
+    def configure_touch(self, command, newtons=None):
+        if command not in ('grip_limit','enable_touch'):
+            raise ValueError('无效触觉操作')
+        with self._mutex:
+            if not self.connected or self._recovery_id is not None or self._pose is not None:
+                return False
+            self._controls.append((command, {'newtons':newtons} if command == 'grip_limit' else {}))
+        self._wake.set()
+        return True
+
     def stop(self):
         with self._mutex:
             if self._recovery_id is not None:
@@ -270,6 +280,8 @@ class Transport:
                 if not isinstance(event, dict):
                     continue
                 self._last_rx = time.monotonic()
+                if event.get('type') == 'touch':
+                    event['received'] = self._last_rx
                 if event.get("type") in {"ready", "positions"}:
                     event["positions"] = validate_pose(event.get("positions"))
                     if event.get("axis_order") != AXIS_ORDER:
@@ -342,7 +354,7 @@ class Transport:
                 raise RuntimeError("SSH 连接/部署失败：" + (detail or str(result.returncode)))
             if halt.is_set():
                 return
-            command = ROS_SETUP + "exec python3 -u ~/" + remote_path
+            command = ROS_SETUP + "exec python3 -u ~/" + remote_path + " --touch"
             process = subprocess.Popen(base + ["bash -c " + shlex.quote(command)],
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE, text=True, encoding="utf-8",
@@ -383,7 +395,9 @@ class Transport:
                     if pose is not None and pose_version != self._pose_version:
                         continue
                     data = {"pose": pose, "version": pose_version} if pose is not None else {}
-                    if recovery_event is not None:
+                    if command in ('grip_limit','enable_touch'):
+                        data = recovery_event
+                    elif recovery_event is not None:
                         # Deliver the pause before sending its paired read;
                         # application callbacks run outside the state mutex.
                         self._emit(recovery_event)

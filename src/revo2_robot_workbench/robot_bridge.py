@@ -3,7 +3,8 @@
 
 Only right-hand bus 6 / device 127 is exposed. The existing, verified
 ~/grasp/hand_canfd.py supplies the CAN-FD encoder and ROS message plumbing.
-No demo code, automatic calibration, firmware setting or body control is used.
+The desktop --touch option polls the five fingers on the same bus. Only an
+explicit enable_touch requests sensor switches and calibrated pressure units.
 
 Protocol reference: https://www.brainco-hz.com/docs/revolimb-hand/revo2/modbus_pro.html
 The application uses Aux,Flex,index,middle,ring,pinky. Register 1010 position /
@@ -139,7 +140,7 @@ class SmoothFollower:
     def hold(self):
         self.velocity = [0.0] * 6
 
-    def step(self, target):
+    def step(self, target, grip_control=False):
         target = validate_pose(target)
         for i, goal in enumerate(target):
             position, velocity = self.position[i], self.velocity[i]
@@ -147,6 +148,9 @@ class SmoothFollower:
             acceleration = max(-MAX_ACCELERATION, min(MAX_ACCELERATION, acceleration))
             velocity = max(-MAX_SLEW_PER_SECOND, min(MAX_SLEW_PER_SECOND,
                                                     velocity + acceleration * TICK_INTERVAL))
+            if grip_control:
+                # Limit approach speed and cancel residual closing velocity at a contact stop.
+                velocity = min(velocity, 20.0, max(0.0, (goal-position)/TICK_INTERVAL))
             next_position = position + velocity * TICK_INTERVAL
             # Never drive beyond an axis's physical normalized range.
             if next_position < 0 or next_position > 100:
@@ -161,6 +165,189 @@ class SmoothFollower:
         return self.position[:], self.velocity[:], reached
 
 
+class TouchMonitor:
+    """One nonblocking Modbus transaction at a time on the existing CAN receiver."""
+    FRESH = .25
+    TIMEOUT = .15
+
+    def __init__(self, send, clock=time.monotonic):
+        self.send, self.clock = send, clock
+        self.vendor = None
+        self.switches = [False] * 5
+        self.calibrated = False
+        self.phase = 'vendor'
+        self.pending = None
+        self.late_single_read = False
+        self.next_poll = self.next_config = 0
+        self.first = None
+        self.values = [None] * 5
+        self.stamp = -math.inf
+        self.sequences = [None] * 5
+        self.updated = [-math.inf] * 5
+        self.note = '正在识别触觉型号'
+        self.limit = None
+        self.ceilings = [None] * 6
+        self.configuring = False
+
+    def request_spec(self):
+        switch = 4000 if self.vendor == 1 else 6130
+        return {
+            'vendor': (3, 970, 1), 'switches': (3, switch, 5), 'units': (3, 6000, 1),
+            'enable': (16, switch, 5), 'calibrate_units': (16, 6000, 1),
+            'normal': (4, 4200, 15), 'status': (4, 4225, 5),
+            'pads1': (4, 6010, 27), 'pads2': (4, 6037, 18),
+        }[self.phase]
+
+    def tick(self, allow_new=True):
+        now = self.clock()
+        if self.pending is not None and now - self.pending[3] >= self.TIMEOUT:
+            fn, _, count, _ = self.pending
+            if (fn,count) == (3,1):
+                self.late_single_read = True
+            self.failed('触觉读取超时')
+        if not allow_new or self.pending is not None or now < self.next_poll or self.phase == 'unsupported':
+            return
+        fn, address, count = self.request_spec()
+        self.pending = (fn, address, count, now)
+        self.send(fn, address, count)
+
+    def failed(self, message):
+        self.pending = self.first = None
+        self.configuring = False
+        self.values = [None] * 5
+        self.phase = 'vendor' if self.vendor is None else 'switches'
+        self.note = message
+        self.next_poll = self.clock() + .5
+
+    def enable(self):
+        if self.vendor not in (1, 2) or self.configuring:
+            return False
+        # A pending sample is read-only. A write echoes its own address and count.
+        if self.pending and (self.pending[0],self.pending[2]) == (3,1):
+            self.late_single_read = True
+        self.pending = self.first = None
+        self.values = [None] * 5
+        self.configuring = True
+        self.phase = 'calibrate_units' if self.vendor == 2 and not self.calibrated else 'enable'
+        self.next_poll = 0
+        self.note = '正在启用并回读传感器'
+        return True
+
+    def accept(self, data):
+        if self.pending is None:
+            return False
+        fn, address, count, sent = self.pending
+        now = self.clock()
+        if now - sent >= self.TIMEOUT:
+            return False
+        if data[1] == fn | 0x80 and len(data) == 5:
+            self.failed('触觉请求被设备拒绝')
+            return True
+        if data[1] != fn:
+            return False
+        if fn == 16:
+            if len(data) != 8 or data[2:6] != struct.pack('>HH', address, count):
+                return False
+            self.phase = 'enable' if self.phase == 'calibrate_units' else 'switches'
+        else:
+            if len(data) != 5 + count*2 or data[2] != count*2:
+                return False
+            self.decoded(struct.unpack('>%dH' % count, data[3:-2]), sent, now)
+        self.pending = None
+        return True
+
+    def decoded(self, words, sent, now):
+        if self.phase == 'vendor':
+            self.vendor = words[-1]
+            if self.vendor not in (1, 2):
+                self.phase = 'unsupported'
+                self.note = '设备未报告触觉模块' if self.vendor == 0 else f'尚未支持设备报告的触觉型号 {self.vendor}'
+                return
+            self.phase = 'switches'
+        elif self.phase == 'switches':
+            self.switches = [w == 1 for w in words]
+            self.values = [v if enabled else None for v,enabled in zip(self.values,self.switches)]
+            if self.vendor == 2:
+                self.phase = 'units'
+            else:
+                self.after_config(now)
+        elif self.phase == 'units':
+            self.calibrated = words[0] == 1
+            self.after_config(now)
+        elif self.phase in ('normal', 'pads1'):
+            self.first = (words, sent)
+            self.phase = 'status' if self.phase == 'normal' else 'pads2'
+        else:
+            first, self.stamp = self.first
+            if self.phase == 'status':
+                values = []
+                for i, word in enumerate(words):
+                    seq = word >> 8
+                    if self.sequences[i] is not None and seq != self.sequences[i]:
+                        self.updated[i] = self.stamp
+                    self.sequences[i] = seq
+                    valid = not (word & 0xff) and now-self.updated[i] < self.FRESH and first[3*i] <= 2500
+                    values.append(first[3*i] / 100 if valid else None)
+            else:
+                # Read the documented nine calibrated pads per finger, in gram-force.
+                pads = first + words
+                values = []
+                for i in range(5):
+                    finger = pads[i*9:i*9+9]
+                    values.append(sum(finger)*.00980665 if 65535 not in finger else None)
+            self.values = [v if enabled else None for v, enabled in zip(values,self.switches)]
+            self.note = '实时采样' if all(v is not None for v in self.values) else '部分指尖关闭、异常或未更新'
+            self.phase = 'switches' if now >= self.next_config else self.first_phase()
+            self.next_poll = now + .04
+            self.first = None
+
+    def first_phase(self):
+        return 'normal' if self.vendor == 1 else 'pads1'
+
+    def after_config(self, now):
+        self.configuring = False
+        self.next_config = now + 1
+        if any(self.switches) and (self.vendor == 1 or self.calibrated):
+            self.phase = self.first_phase()
+        else:
+            self.note = '请开启触觉测量'
+            self.values = [None] * 5
+            self.phase = 'switches'
+            self.next_poll = self.next_config
+
+    def fresh_values(self):
+        return self.values if self.clock()-self.stamp < self.FRESH else [None]*5
+
+    def report(self):
+        return dict(type='touch', vendor=self.vendor, forces=self.fresh_values(), unit='N',
+                    note=self.note, limit=self.limit, blocked=[p is not None for p in self.ceilings],
+                    needs_enable=self.vendor in (1,2) and not self.configuring and
+                    (not all(self.switches) or (self.vendor == 2 and not self.calibrated)))
+
+    def set_limit(self, value):
+        if value is not None and (type(value) not in (int,float) or not .1 <= value <= 25
+                                  or None in self.fresh_values()):
+            return False
+        self.limit = value
+        self.ceilings = [None] * 6
+        return True
+
+    def bounded_target(self, requested, position):
+        if self.limit is None:
+            return requested
+        forces = self.fresh_values()
+        result = requested[:]
+        for axis, finger in enumerate((0,0,1,2,3,4)):
+            if requested[axis] < position[axis]:
+                self.ceilings[axis] = None
+            elif requested[axis] > position[axis] and (forces[finger] is None or forces[finger] >= self.limit):
+                ceiling = self.ceilings[axis]
+                self.ceilings[axis] = position[axis] if ceiling is None else min(ceiling,position[axis])
+            if self.ceilings[axis] is not None:
+                result[axis] = min(result[axis], self.ceilings[axis])
+        return result
+
+
 class HandAdapter:
     """A deliberately small whitelist over the deployed CAN-FD module."""
 
@@ -172,6 +359,7 @@ class HandAdapter:
         self.minimum = None
         self.maximum = None
         self.max_speed = None
+        self.touch = None
 
     def start(self):
         sys.path.insert(0, str(Path.home() / "grasp"))
@@ -198,7 +386,8 @@ class HandAdapter:
 
     def _read(self, function, address, count):
         if (function, address, count) not in {(0x03, 901, 1), (0x03, 937, 1),
-                                               (0x03, 946, 6), (0x03, 952, 6), (0x03, 958, 6), (0x04, 2000, 6)}:
+                                               (0x03, 936, 2), (0x03, 946, 6), (0x03, 952, 6),
+                                               (0x03, 958, 6), (0x04, 2000, 6)}:
             raise ValueError("Register read outside whitelist")
         p = self.protocol
         packet = p.pack_canfd(DEVICE, 0, p.build_modbus_frame(
@@ -237,7 +426,14 @@ class HandAdapter:
 
     def read_positions(self):
         # Other software might change the unit mode while we are connected.
-        self.unit_mode = self._read(0x03, 937, 1)[0]
+        # A delayed pressure-mode reply also contains one word (FC03).
+        # Use a different response size while tactile reads share this RX stream.
+        if self.touch and self.touch.pending is not None:
+            raise RuntimeError("Position read must wait for pending tactile transaction")
+        if self.touch and self.touch.late_single_read:
+            self.unit_mode = self._read(0x03, 936, 2)[1]
+        else:
+            self.unit_mode = self._read(0x03, 937, 1)[0]
         self.raw_positions = self._read(0x04, 2000, 6)
         return feedback_to_pose(self.raw_positions, self.unit_mode, self.minimum, self.maximum)
 
@@ -250,6 +446,19 @@ class HandAdapter:
         payload = struct.pack(">HHB", 1010, 12, 24) + struct.pack(">12H", *words)
         frame = self.protocol.build_modbus_frame(DEVICE, 0x10, payload)
         self.ros.send_frame(self.protocol.pack_canfd(DEVICE, 0, frame))
+
+    def send_touch(self, function, address, count):
+        if (function,address,count) != self.touch.request_spec():
+            raise ValueError("Unexpected tactile register request")
+        if (self.ros.bus,self.ros.device_id) != (BUS,DEVICE):
+            raise RuntimeError("Unexpected tactile bus/device")
+        payload = struct.pack('>HH', address, count)
+        if function == 16:
+            if (address,count) not in ((4000,5),(6130,5),(6000,1)):
+                raise ValueError("Unexpected tactile configuration write")
+            payload += bytes([count*2]) + struct.pack('>H',1)*count
+        frame = self.protocol.build_modbus_frame(DEVICE,function,payload)
+        self.ros.send_frame(self.protocol.pack_canfd(DEVICE,0,frame))
 
     def check_responses(self):
         """Drain write replies without blocking the output clock.
@@ -273,7 +482,10 @@ class HandAdapter:
             if p.crc16_modbus(data[:-2]) != int.from_bytes(data[-2:], "little"):
                 continue
             if data[1] == 0x90:
-                raise RuntimeError("Hand rejected position/time command with Modbus exception %d" % data[2])
+                operation = "CANFD write" if self.touch and self.touch.configuring else "position/time command"
+                raise RuntimeError("Hand rejected %s with Modbus exception %d" % (operation,data[2]))
+            if self.touch is not None:
+                self.touch.accept(data)
 
     def close(self):
         if self.ros is not None:
@@ -308,6 +520,8 @@ class Session:
         self.write_times = []
         self.last_timing_report = 0.0
         self.last_write_time = None
+        self.touch = getattr(hand, 'touch', None)
+        self.next_touch_report = 0
 
     def start(self):
         self.applied = validate_pose(self.hand.start())
@@ -354,7 +568,7 @@ class Session:
             raise ValueError("Expected JSON object")
         command = message.get("command")
         request_id = message.get("id")
-        if command not in {"set_pose", "read_positions", "stop", "ping", "close"}:
+        if command not in {"set_pose", "read_positions", "stop", "ping", "close", "grip_limit", "enable_touch"}:
             raise ValueError("Unknown command")
         now = self.clock()
         self.last_command = now
@@ -363,6 +577,16 @@ class Session:
         if command == "close":
             self.cancel()
             self.closed = True
+        elif command in ("grip_limit","enable_touch"):
+            ok = False
+            if self.touch and self.target is None and not self.awaiting_stop and self.pending_read is None:
+                if command == 'grip_limit' and 'newtons' in message:
+                    ok = self.touch.set_limit(message['newtons'])
+                elif command == 'enable_touch':
+                    ok = self.touch.enable()
+            self.emit(dict(type='touch_setting', ok=ok, command=command))
+            self.next_touch_report = 0
+            return
         elif command == "read_positions":
             if self.pending_read is None:
                 self.pending_read = (request_id, None)
@@ -419,11 +643,16 @@ class Session:
             return
         if hasattr(self.hand, "check_responses"):
             self.hand.check_responses()
+        if self.touch is not None:
+            self.touch.tick(allow_new=self.pending_read is None or self.target is not None)
+            if now >= self.next_touch_report:
+                self.emit(self.touch.report())
+                self.next_touch_report = now + .08
         if self.target is not None and now - self.last_source > SOURCE_TIMEOUT:
             self.cancel("source_timeout")
         if self.target is None:
             self.write_times.clear()
-            if self.pending_read is not None:
+            if self.pending_read is not None and (self.touch is None or self.touch.pending is None):
                 request, self.pending_read = self.pending_read, None
                 self._read_positions(*request)
             self.next_tick = now + TICK_INTERVAL
@@ -440,7 +669,8 @@ class Session:
         if self.next_tick <= now + 1e-9:
             self.next_tick = now + TICK_INTERVAL
         target = self.target[:]
-        position, velocities, reached = self.follower.step(target)
+        goal = self.touch.bounded_target(target,self.applied) if self.touch else target
+        position, velocities, reached = self.follower.step(goal, self.touch is not None and self.touch.limit is not None)
         self.hand.set_pose(position, velocities)
         self.last_write_time = now
         self.applied = position
@@ -529,6 +759,8 @@ def main():
     try:
         lock = acquire_lock()
         hand = HandAdapter()
+        if sys.argv[1:] == ['--touch']:
+            hand.touch = TouchMonitor(hand.send_touch)
         session = Session(hand, emit)
         signal.signal(signal.SIGTERM, lambda *_: quit_event.set())
         signal.signal(signal.SIGINT, lambda *_: quit_event.set())
