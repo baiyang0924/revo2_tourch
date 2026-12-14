@@ -1,5 +1,11 @@
 # Revo2 灵巧手工作台
 
+## 直接使用 Windows 64 位免安装版
+
+下载 [Windows 免安装包](https://github.com/baiyang0924/revo2_tourch/releases/download/desktop-2026.12.14.1/Revo2-Desktop-2026.12.14.1-Win64.zip)，在资源管理器中选择「全部解压」。打开解压后的文件夹，双击带手形图标的 **灵巧手工作台.exe**。保留旁边的 `_runtime` 文件夹，需要桌面入口时给 EXE 创建快捷方式。程序从离线预览开始。
+
+免安装版包含 Python、手部识别模型、摄像头组件与三维预览。直接进入「视觉示教」选择相机，点「开启摄像头」。实机连接仍需要 Windows OpenSSH 客户端和机器人登录配置。升级时请保留旧版的 `data` 目录。
+
 面向 BrainCo Revo2 右手的 Windows 桌面工作台：通过 SSH 连接机器人，编辑和播放六轴动作，使用三维模型预览目标姿态，也支持摄像头视觉示教。
 
 ![Revo2 手部模型多姿态预览](official_review_grid.png)
@@ -43,7 +49,9 @@
 
 三维模型按目标百分比展示，未经实机角度标定，**不代表实际位置或实时反馈**。实际设备位置以只读检查结果为准，读取值也只是读取时刻的快照。
 
-## 安装与启动
+## 源码版安装与启动
+
+如需构建免安装包，请参阅 [Windows 打包说明](packaging_windows/README.md)。使用免安装版可跳过本节。
 
 需要 Windows、Python 3.10（含 Tkinter）及可用的 OpenSSH 客户端。安装依赖并启动：
 
@@ -65,7 +73,7 @@
 
 ## 数据和测试
 
-用户手势、视觉校准、连接设置和日志保存在本地 `data/`；这些数据可能包含个人配置，应避免提交到公开仓库。视觉示教还需要 [MediaPipe 手部识别模型](https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task)：下载后放在 `models/hand_landmarker.task`。模型文件不随公开仓库分发。
+用户手势、视觉校准、连接设置和日志保存在本地 `data/`；这些数据可能包含个人配置，应避免提交到公开仓库。视觉示教还需要 [MediaPipe 手部识别模型](https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task)：下载后放在 `models/hand_landmarker.task`。模型文件不提交到 Git，生成免安装包时会单独校验并放入包内。
 
 离线回归测试：
 

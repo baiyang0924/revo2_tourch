@@ -1,0 +1,18 @@
+灵巧手工作台  ·  Windows 64 位免安装版
+
+1. 在压缩包上点右键，选择“全部解压”。建议选择本地可写的文件夹。
+2. 双击带手形图标的“灵巧手工作台.exe”。系统隐藏扩展名时，文件类型显示为“应用程序”。
+3. 选择“视觉示教”，选好摄像头后点“开启摄像头”。第一次出画可能需要几秒。
+   当前步骤只开启预览。按提示完成张开、握拳、拇指横收三步标定后，才需要点“开始模仿”。
+4. 相机无画面时，请检查其他软件是否已占用相机，以及 Windows 是否允许桌面应用使用摄像头。
+
+包内已有 Python、视觉识别、三维预览及手部模型。无需另装 Python 或单独下载模型。
+请保留程序同级的 _runtime 文件夹。需要桌面入口时，可为应用程序创建快捷方式，避免单独移动 EXE。
+手势、标定与连接设置保存在程序旁的 data 文件夹，升级时保留该目录，不要对外分享。
+连接机器人仍需要 Windows OpenSSH 客户端、正确的 SSH 登录配置及机器人端驱动。
+打开程序默认离线。开启摄像头无需连接或启用电机。停止发送不会切断电机电源。
+
+手部识别采用 Google MediaPipe Hand Landmarker float16 v1
+https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+Revo 2 右手几何及许可见 _runtime/studio/assets/revo2。
+组件版本见 _runtime/versions.txt，随附许可文件保留在运行库及相应组件目录中。

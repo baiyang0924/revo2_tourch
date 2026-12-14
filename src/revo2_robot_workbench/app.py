@@ -20,7 +20,7 @@ from transport import Transport
 from vision_stream import LatestVisionEvents, VisionRates
 
 HERE = Path(__file__).resolve().parent
-VERSION = '2026.12.14'
+VERSION = '2026.12.14.1'
 DATA = HERE / 'data'
 BG = '#edf2f6'
 PANEL = '#ffffff'
