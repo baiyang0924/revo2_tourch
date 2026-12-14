@@ -12,6 +12,11 @@ final class BridgeController {
     interface Observer { void changed(State state, String message, double[] aligned, Delivery delivery); }
     private static final String[] AXES = {"thumbAux", "thumbFlex", "index", "middle", "ring", "pinky"};
     private final Observer observer;
+    // Match the first bridge response to each actual SSH write. One pose id
+    // can appear in many servo ticks. Later ticks are not new RTT samples.
+    private final long[] sentId=new long[128], sentAt=new long[128];
+    private double meanRtt=-1;
+    private long lastSample;
     private State state = State.CONNECTING;
     private double[] target;
     private boolean moving, stopPending, baselineDelivered;
@@ -24,6 +29,31 @@ final class BridgeController {
     }
 
     synchronized State state() { return state == State.ARMED && !baselineDelivered ? State.ALIGNING : state; }
+    synchronized long roundTripMs(long now) {
+        return state==State.OFFLINE || now-lastSample>=2500 ? -1 : Math.round(meanRtt);
+    }
+    synchronized void sending(JSONObject packet, long now) {
+        String cmd=packet.optString("command");
+        if(!"set_pose".equals(cmd) && !"ping".equals(cmd))return;
+        long id=packet.optLong("id",-1);
+        if(id<=0)return;
+        int index=(int)(id%sentId.length);
+        sentId[index]=id;
+        sentAt[index]=now;
+    }
+    private void sampleResponse(JSONObject packet, long now) {
+        long id=packet.optLong("id",-1);
+        if(id<=0)return;
+        int index=(int)(id%sentId.length);
+        if(sentId[index]!=id)return;
+        sentId[index]=0;
+        long elapsed=now-sentAt[index];
+        if(elapsed<0 || elapsed>=2500 || packet.has("rejected"))return;
+        if(!"ping".equals(packet.optString("command")) &&
+                !("set_pose".equals(packet.optString("command")) && packet.has("published_count")))return;
+        meanRtt=meanRtt<0 || now-lastSample>=2500 ? elapsed : meanRtt+.25*(elapsed-meanRtt);
+        lastSample=now;
+    }
     synchronized void waitForReady(long now) { deadline = now + 12000; }
     private void change(State next, String message, double[] pose) {
         state = next;
@@ -154,6 +184,7 @@ final class BridgeController {
                 }
                 break;
             case "ack":
+                sampleResponse(message,now);
                 if ("set_pose".equals(message.optString("command")) && message.optBoolean("reached") &&
                         message.optLong("version", -1) == version) moving = false;
                 break;
@@ -164,6 +195,10 @@ final class BridgeController {
                 break;
             case "error":
                 String reason = message.optString("message").toLowerCase(java.util.Locale.ROOT);
+                if(reason.contains("no hardware subscriber"))
+                    throw new IOException("已登录机器人，但右手 CAN FD 驱动未就绪。请检查机器人运行状态后重连。");
+                if(reason.contains("no valid right-hand response"))
+                    throw new IOException("机器人已连接，但右手位置读取超时。请检查右手供电和总线连接。");
                 throw new IOException(reason.contains("another") || reason.contains("lock") ||
                     reason.contains("resource temporarily unavailable")
                     ? "灵巧手正被其他工作台使用，请先断开原有连接" : "机器人适配器报错，请检查右手驱动与 ROS 环境");

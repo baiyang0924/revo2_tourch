@@ -4,10 +4,14 @@ package com.revo2.handstudio;
 final class VisionMotion {
     static final int TICK_MS = 20;
     static final long TRACK_TIMEOUT_MS = 350;
-    private final float[] position = new float[6], goal = new float[6];
+    private static final double MAX_STEP = VisionMapper.MAX_PER_MS * TICK_MS;
+    private static final double SINGLE_FRAME_LIMIT = VisionMapper.MAX_PER_MS * 100;
+    private static final int MAX_TICKS = 10;
+    private final float[] position = new float[6], goal = new float[6], previous = new float[6];
+    private final int[] steps = new int[6];
     private boolean aligned;
     private int remaining;
-    private long deadline;
+    private long deadline, previousCapture = -1;
 
     float[] start(double[] baseline) {
         discard();
@@ -21,32 +25,52 @@ final class VisionMotion {
         return position.clone();
     }
 
-    void discard() { remaining = 0; }
+    void discard() {
+        remaining = 0;
+        previousCapture = -1;
+    }
 
     boolean offer(float[] pose, long frameInterval, long capturedAt, long now) {
+        long interval = capturedAt - previousCapture;
+        boolean continuous = previousCapture >= 0 && interval > 0 && interval <= 300;
         discard();
-        if (!aligned || pose == null || pose.length != 6 || capturedAt > now) return false;
-        // Replace any unfinished segment from its last emitted position. Never extrapolate.
-        int ticks = (int)Math.max(1, Math.min(10, (frameInterval + TICK_MS / 2) / TICK_MS));
-        deadline = Math.min(capturedAt + TRACK_TIMEOUT_MS, now + (ticks + 1) * TICK_MS);
-        if (deadline <= now + TICK_MS) return false;
-        double travel = VisionMapper.MAX_PER_MS * Math.min(100, ticks * TICK_MS);
-        boolean changed = false;
+        if (!aligned || pose == null || pose.length != 6 || capturedAt > now
+                || now - capturedAt >= TRACK_TIMEOUT_MS - TICK_MS) return false;
+        for (float value : pose) if (!BridgeController.valid(value)) return false;
+        // Small movements settle within 40 ms, independent of slow camera cadence.
+        // A sustained, corroborated target can use up to 200 ms of bounded steps.
+        int smoothTicks = frameInterval >= 30 ? 2 : 1;
         for (int i = 0; i < 6; i++) {
-            if (!BridgeController.valid(pose[i])) return false;
             double delta = pose[i] - position[i];
+            double confirmed = continuous ? Math.signum(delta) * (previous[i] - position[i]) : 0;
+            double travel = Math.min(MAX_TICKS * MAX_STEP, Math.max(SINGLE_FRAME_LIMIT, confirmed));
+            // Cap a single abrupt jump from the last *emitted* position, not the
+            // previous camera goal, which can be far ahead during a reversal.
+            long gap = continuous ? interval : frameInterval;
+            if (gap <= 150 && Math.abs(delta) > 35 && (!continuous || Math.abs(pose[i] - previous[i]) > 35))
+                travel = .3 * VisionMapper.MAX_PER_MS * Math.min(100, Math.max(1, gap));
             goal[i] = (float)(position[i] + Math.max(-travel, Math.min(travel, delta)));
-            changed |= Math.abs(delta) >= .1 || (delta != 0 && (pose[i] == 0 || pose[i] == 100));
+            previous[i] = pose[i];
+            steps[i] = 0;
+            if (Math.abs(delta) >= .1 || (delta != 0 && (pose[i] == 0 || pose[i] == 100))) {
+                int needed = (int)Math.ceil(Math.abs(goal[i] - position[i]) / MAX_STEP);
+                steps[i] = Math.min(MAX_TICKS, Math.max(smoothTicks, needed));
+                remaining = Math.max(remaining, steps[i]);
+            }
         }
-        if (changed) remaining = ticks;
-        return changed;
+        previousCapture = capturedAt;
+        deadline = Math.min(capturedAt + TRACK_TIMEOUT_MS, now + (remaining + 1) * TICK_MS);
+        return pending();
     }
 
     float[] step(long now) {
         if (now >= deadline) discard();
         if (remaining == 0) return null;
-        for (int i = 0; i < 6; i++)
-            position[i] += (goal[i] - position[i]) / remaining;
+        for (int i = 0; i < 6; i++) {
+            if (steps[i] == 0) continue;
+            position[i] += (goal[i] - position[i]) / steps[i];
+            steps[i]--;
+        }
         remaining--;
         return position.clone();
     }

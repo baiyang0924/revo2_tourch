@@ -30,6 +30,31 @@ public class BridgeControllerTest {
         gate.receive(feedback("positions").put("recovery_id",begin()),3);
         assertEquals(State.ARMED,gate.state());
     }
+    @Test public void roundTripUsesOnlyFirstMatchingAckAndExpires() throws Exception {
+        arm();
+        assertEquals(-1,gate.roundTripMs(10));
+        gate.setAxis(2,46,10);
+        JSONObject pose=gate.next(11);
+        gate.sending(pose,12);
+        JSONObject ack=new JSONObject().put("type","ack").put("command","set_pose")
+                .put("id",pose.getLong("id")).put("published_count",1);
+        gate.receive(ack,42);
+        gate.receive(ack.put("published_count",2),62);
+        assertEquals(30,gate.roundTripMs(63));
+        JSONObject rejected=gate.next(65);
+        gate.sending(rejected,65);
+        gate.receive(ack.put("id",rejected.getLong("id")).put("rejected","stale_target"),68);
+        assertEquals(30,gate.roundTripMs(69));
+        gate.disarm();
+        gate.next(70);
+        JSONObject ping=gate.next(830);
+        gate.sending(ping,830);
+        gate.receive(new JSONObject().put("type","ack").put("command","ping").put("id",ping.getLong("id")),840);
+        assertEquals(25,gate.roundTripMs(841));
+        assertEquals(-1,gate.roundTripMs(3340));
+        assertEquals(State.CONNECTED,gate.state());
+    }
+
     @Test public void openingIsReadOnlyAndNewArmNeedsMatchingReadback() throws Exception {
         gate.setAxis(0,100,0);
         assertNull(gate.next(0));
@@ -118,6 +143,17 @@ public class BridgeControllerTest {
         assertEquals(State.ALIGNING,delayed.state());
         assertFalse(pending.get(2).consume());
     }
+    @Test public void distinguishRobotDriverFromHandReadTimeout() {
+        for(String[] scenario:new String[][]{
+            {"No hardware subscriber on /canfd_packet/tx (ROS domain 22)","驱动未就绪"},
+            {"No valid right-hand response for register 901","读取超时"}}){
+            IOException error=assertThrows(IOException.class,()->gate.receive(
+                    new JSONObject().put("type","error").put("message",scenario[0]),1));
+            assertTrue(error.getMessage().contains(scenario[1]));
+            assertEquals(State.CONNECTING,gate.state());
+        }
+    }
+
     @Test public void invalidHandshakeFailsBeforeMotion() throws Exception {
         try {gate.receive(ready().put("bus",9),0); fail();} catch (IOException expected) {}
         try {gate.receive(ready().put("positions",new JSONArray("[11,22,33,44,55,101]")),1); fail();}

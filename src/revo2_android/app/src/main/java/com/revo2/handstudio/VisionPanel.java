@@ -42,6 +42,7 @@ public final class VisionPanel extends LinearLayout {
         void onPose(float[] pose, boolean following);
         default double[] followBaseline() { return null; }
         default void onFollowStep(float[] pose) {}
+        default long roundTripMs() { return -1; }
         boolean canFollow();
         default boolean isAligning() { return false; }
         void onHold();
@@ -66,6 +67,8 @@ public final class VisionPanel extends LinearLayout {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final VisionMapper mapper = new VisionMapper();
     private final VisionMotion motion = new VisionMotion();
+    private final VisionStats stats = new VisionStats();
+    private final Runnable refreshStats = this::showStats;
     private final Runnable move = this::moveOneStep;
     private final ArrayDeque<Sample> recent = new ArrayDeque<>();
     private final ArrayList<Lens> lenses = new ArrayList<>();
@@ -124,13 +127,14 @@ public final class VisionPanel extends LinearLayout {
             }
         }
     }
-    private final TextView placeholder, status, calibrationHint;
+    private final TextView placeholder, status, calibrationHint, timing;
     private final Button lensButton, cameraButton, followButton, calibrationButton;
     private String selectedId;
     private TeachingCamera camera;
     private Mode mode = Mode.PREVIEW;
     private int generation, validFrames;
     private long lastGood = -1, lastSample = -1, lastArrival, silenceLimit, lastCommandAt, requestedAt, waitUntil;
+    private long lastStepAt;
     private double[] recoveryBaseline;
 
     public VisionPanel(Activity activity, Listener listener) {
@@ -190,6 +194,9 @@ public final class VisionPanel extends LinearLayout {
 
         followButton = s.button("开始跟随", this::toggleFollow);
         s.add(devices, followButton, 8);
+        timing = s.text("", 13, s.secondary, false);
+        timing.setVisibility(GONE);
+        s.add(devices, timing, 8);
         LinearLayout teaching = s.card();
         s.add(settings, teaching, 10);
         s.add(teaching, s.text("个人校准（可选）", 18, s.ink, true), 0);
@@ -203,6 +210,12 @@ public final class VisionPanel extends LinearLayout {
 
     void expandPreview(boolean wide) {
         stage.setLayoutParams(new LayoutParams(LayoutParams.MATCH_PARENT,s.dp(wide?360:228)));
+    }
+
+    private void showStats() {
+        if (camera == null) return;
+        timing.setText(stats.report(SystemClock.elapsedRealtime(), listener.roundTripMs()));
+        main.postDelayed(refreshStats, 1000);
     }
 
     private void setControlState() {
@@ -324,14 +337,18 @@ public final class VisionPanel extends LinearLayout {
                     if (validFrames == 0 && mode == Mode.PREVIEW) status.setText("摄像头已开启，等待右手入镜。");
                 }
             }
-            @Override public void reading(VisionMapper.Reading reading, float[] points, OutputTransform source, long time) {
+            @Override public void reading(VisionMapper.Reading reading, float[] points, OutputTransform source,
+                                          VisionStats.Frame frame) {
                 if (epoch != generation) return;
+                long now = SystemClock.elapsedRealtime(), time = frame.capturedAt;
+                stats.received(frame, reading != null && time > lastSample && time <= now
+                        && now - time < TRACK_TIMEOUT_MS, now);
+                onReading(reading, time, points != null);
                 OutputTransform target = picture.getOutputTransform();
                 if (points != null && target != null) {
                     new CoordinateTransform(source, target).mapPoints(points);
                     updateOverlay(points, time);
                 }
-                onReading(reading, time, points != null);
             }
             @Override public void error(String message) {
                 if (epoch != generation) return;
@@ -339,6 +356,10 @@ public final class VisionPanel extends LinearLayout {
                 status.setText(message);
             }
         });
+        stats.start(SystemClock.elapsedRealtime());
+        timing.setText("正在测量识别耗时…");
+        timing.setVisibility(VISIBLE);
+        main.postDelayed(refreshStats, 1000);
         camera.start(lens.id);
         status.setText("正在启动本机右手识别…");
         setControlState();
@@ -409,7 +430,11 @@ public final class VisionPanel extends LinearLayout {
             return;
         }
         float[] sample = motion.step(now);
-        if (sample != null) listener.onFollowStep(sample);
+        if (sample != null) {
+            lastStepAt = now;
+            listener.onFollowStep(sample);
+            stats.submitted(lastGood, SystemClock.elapsedRealtime());
+        }
         if (motion.pending()) main.postDelayed(move, VisionMotion.TICK_MS);
     }
 
@@ -461,6 +486,7 @@ public final class VisionPanel extends LinearLayout {
             beginFollow();
             if (baseline != null) {
                 mapper.startAt(baseline, time - interval);
+                lastStepAt = now;
                 listener.onFollowStep(baseline);
             }
         }
@@ -472,8 +498,12 @@ public final class VisionPanel extends LinearLayout {
         if (following) {
             // New detections replace the goal without restarting the output clock.
             boolean scheduled = motion.pending();
-            if (!motion.offer(pose, interval, time, now)) main.removeCallbacks(move);
-            else if (!scheduled) main.postDelayed(move, VisionMotion.TICK_MS);
+            if (!motion.offer(mapper.followTarget(), interval, time, now)) main.removeCallbacks(move);
+            else if (!scheduled) {
+                long wait = lastStepAt + VisionMotion.TICK_MS - now;
+                if (wait > 0) main.postDelayed(move, wait);
+                else moveOneStep();
+            }
         }
         listener.onPose(pose, following);
     }
@@ -552,6 +582,9 @@ public final class VisionPanel extends LinearLayout {
         recent.clear();
         validFrames = 0; lastGood = -1; lastSample = -1;
         main.removeCallbacks(checkDeadline);
+        main.removeCallbacks(refreshStats);
+        timing.setVisibility(GONE);
+        timing.setText("");
         main.removeCallbacks(fadeOverlay);
         main.removeCallbacks(clearOverlay);
         clearOverlay.run();

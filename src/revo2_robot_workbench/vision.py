@@ -122,15 +122,18 @@ class Mapper:
     DEFAULT_OPEN = np.array([35, 5, 5, 5, 5, 5], dtype=float)
     DEFAULT_SPAN = np.array([70, 75, 85, 85, 85, 85], dtype=float)
 
-    def __init__(self, path: str | Path | None = None, *, smooth_seconds: float = .065,
+    def __init__(self, path: str | Path | None = None, *, smooth_seconds: float | None = None,
                  max_speed: float = 220.0, deadband: float = .55):
         self.path = Path(path) if path is not None else None
-        self.smooth_seconds = max(0.0, float(smooth_seconds))
+        # An explicitly configured time constant retains fixed smoothing.
+        self.smooth_seconds = None if smooth_seconds is None else max(0.0, float(smooth_seconds))
         self.max_speed = max(1.0, float(max_speed))
         self.deadband = max(0.0, float(deadband))
         self._lock = threading.RLock()
         self.samples: dict[str, list[float]] = {}
         self._filtered: np.ndarray | None = None
+        self._previous: np.ndarray | None = None
+        self._velocity = np.zeros(6)
         self._last_time: float | None = None
         if self.path is not None and self.path.exists():
             self.load()
@@ -143,6 +146,8 @@ class Mapper:
     def reset_filter(self) -> None:
         with self._lock:
             self._filtered = None
+            self._previous = None
+            self._velocity.fill(0)
             self._last_time = None
 
     def calibrate(self, name: str, raw: Sequence[float]) -> None:
@@ -185,8 +190,21 @@ class Mapper:
                 self._filtered = target.copy()
             else:
                 # A long tracking loss must not allow an abrupt jump on recovery.
-                dt = min(.10, max(.001, now - self._last_time))
-                alpha = 1.0 if self.smooth_seconds == 0 else 1.0 - math.exp(-dt / self.smooth_seconds)
+                gap = now - self._last_time
+                dt = min(.10, max(.001, gap))
+                if self.smooth_seconds is None:
+                    # Estimate motion per joint, never extrapolate the next position.
+                    # Resting fingers stay quiet even when a neighbour moves fast.
+                    if gap > .18 or gap <= 0:
+                        self._velocity.fill(0)
+                    else:
+                        velocity = (target - self._previous) / dt
+                        self._velocity += (1. - math.exp(-dt / .060)) * (velocity - self._velocity)
+                    motion = np.clip((np.abs(self._velocity) - 8.) / 58., 0., 1.)
+                    tau = .105 - .078 * motion
+                    alpha = 1. - np.exp(-dt / tau)
+                else:
+                    alpha = 1.0 if self.smooth_seconds == 0 else 1.0 - math.exp(-dt / self.smooth_seconds)
                 step = alpha * (target - self._filtered)
                 step = np.clip(step, -self.max_speed * dt, self.max_speed * dt)
                 # Soft noise attenuation, not a sticky dead zone that releases
@@ -194,6 +212,7 @@ class Mapper:
                 if self.deadband:
                     step *= .25 + .75 * np.minimum(1, np.abs(target-self._filtered) / self.deadband)
                 self._filtered += step
+            self._previous = target
             self._last_time = now
             return np.round(self._filtered, 3).tolist()
 
@@ -266,6 +285,7 @@ class RightHandTracker:
         self.width = None
         self.last_seen = None
         self.last_right = None
+        self.ambiguous = False
 
     @staticmethod
     def geometry(points):
@@ -282,6 +302,7 @@ class RightHandTracker:
         return center, float(width)
 
     def select(self, result, now):
+        self.ambiguous = False
         active = self.center is not None and now-self.last_seen <= .8
         candidates = []
         for index, categories in enumerate(result.handedness):
@@ -311,8 +332,10 @@ class RightHandTracker:
         candidates.sort(key=lambda row: row[0])
         if not candidates:
             return None
-        if active and len(candidates)>1 and candidates[1][0]-candidates[0][0] < .025:
-            return None  # Crossing hands: keep the last pose, never guess identity.
+        if len(candidates)>1 and (not active or candidates[1][0]-candidates[0][0] < .025):
+            # Handedness confidence alone cannot identify which operator to follow.
+            self.ambiguous = True
+            return None
         _, index, score, self.center, self.width, right = candidates[0]
         self.last_seen = now
         if right:
@@ -426,6 +449,7 @@ class CameraWorker:
             while not self._stop.is_set():
                 frame_start = time.monotonic()
                 ok, bgr = capture.read()
+                stamp = time.monotonic()  # Earliest available host timestamp, before RGB conversion.
                 if self._stop.is_set():
                     break
                 if not ok:
@@ -440,12 +464,18 @@ class CameraWorker:
                 # Tasks (unlike Legacy Hands) labels anatomical sides on raw
                 # input; mirror the PREVIEW below, never the inference input.
                 rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                stamp = time.monotonic()
                 timestamp_ms = max(last_timestamp + 1, int(stamp * 1000))
                 last_timestamp = timestamp_ms
-                result = detector.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), timestamp_ms)
+                image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                inference_start = time.monotonic()
+                result = detector.detect_for_video(image, timestamp_ms)
+                inference_ms = (time.monotonic() - inference_start) * 1000
                 if self._stop.is_set():
                     break
+                if tracker.last_seen is not None and stamp - tracker.last_seen > .8:
+                    # A new operator must not inherit a previous operator's occluded thumb.
+                    previous_raw = None
+                    stable = 0
                 candidate = tracker.select(result, stamp)
                 tracking = False
                 raw = None
@@ -469,6 +499,9 @@ class CameraWorker:
                     except ValueError as exc:
                         stable = 0
                         self._status(str(exc))
+                elif tracker.ambiguous:
+                    stable = 0
+                    self._status("多只手难以区分 · 保持姿态，请只让一只右手入镜")
                 else:
                     stable = max(0, stable-1)
                     self._status("右手暂时不可见 · 保持姿态，等待重新识别")
@@ -481,6 +514,7 @@ class CameraWorker:
                 frame_times = [t for t in frame_times if stamp-t <= 1.5]
                 fps = ((len(frame_times)-1)/(stamp-frame_times[0]) if len(frame_times)>1 else 0)
                 self._emit({"type": "frame", "rgb": rgb, "timestamp": stamp,
+                            "inference_ms": inference_ms,
                             "pose": last_pose, "tracking": tracking, "fps": fps})
                 # Camera/inference sets the real rate. Remove the old 20 fps
                 # artificial cap; retain a short stop-aware wait for test inputs.

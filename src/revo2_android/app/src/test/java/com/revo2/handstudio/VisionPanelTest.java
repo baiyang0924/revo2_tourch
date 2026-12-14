@@ -74,7 +74,8 @@ public class VisionPanelTest {
         clearInvocations(listener);
         button(panel,"开始跟随").performClick();
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100));
-        panel.onReading(new VisionMapper.Reading(FIST,true), SystemClock.elapsedRealtime(),true);
+        double[] small = {35,5,22,5,5,5};
+        panel.onReading(new VisionMapper.Reading(small,true), SystemClock.elapsedRealtime(),true);
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(80));
         ArgumentCaptor<float[]> output = ArgumentCaptor.forClass(float[].class);
         verify(listener, times(5)).onFollowStep(output.capture());
@@ -89,6 +90,8 @@ public class VisionPanelTest {
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100));
         verify(listener, never()).onFollowStep(any());
         panel.onReading(new VisionMapper.Reading(FIST,true), SystemClock.elapsedRealtime(),true);
+        verify(listener).onFollowStep(any()); // after idle, a fresh result can start immediately
+        clearInvocations(listener);
         button(panel,"停止跟随").performClick();
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500));
         verify(listener, never()).onFollowStep(any());

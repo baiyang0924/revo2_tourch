@@ -113,8 +113,11 @@ final class SshBridge {
             if (protocol.state() != HandConnection.State.CONNECTING && time - lastReceived > 5000)
                 throw new IOException("机器人心跳超时，已关闭电机输出");
             JSONObject command = protocol.next(time);
-            if (!cancelled && command != null && protocol.current(command)) {
-                output.write((command + "\n").getBytes(StandardCharsets.UTF_8));
+            if (!cancelled && command != null) {
+                byte[] lineBytes=(command+"\n").getBytes(StandardCharsets.UTF_8);
+                if (cancelled || !protocol.current(command)) continue;
+                protocol.sending(command,now());
+                output.write(lineBytes);
                 output.flush();
             }
             if (available <= chunk.length) Thread.sleep(5);

@@ -11,6 +11,7 @@ final class VisionMapper {
     static final double MAX_PER_MS = .22;
     final double[][] anchors = new double[3][];
     private float[] filtered;
+    private final float[] observed = new float[6];
     private final double[] previousTarget = new double[6];
     private long previousMs;
 
@@ -125,9 +126,13 @@ final class VisionMapper {
 
     void startAt(float[] baseline, long ms) {
         filtered = baseline.clone();
-        for (int i = 0; i < 6; i++) previousTarget[i] = baseline[i];
+        for (int i = 0; i < 6; i++) previousTarget[i] = observed[i] = baseline[i];
         previousMs = ms;
     }
+
+    // VisionMotion applies the physical slew limit on its output clock. Feeding the
+    // already rate-limited recording back into it would limit travel twice at low fps.
+    float[] followTarget() { return observed.clone(); }
 
     float[] map(double[] raw, long ms) {
         boolean personal = calibrated();
@@ -141,17 +146,22 @@ final class VisionMapper {
             if (i > 0 && personal) span = anchors[1][i] - low[i];
             double delta = i == 0 ? angleDelta(raw[i], low[i]) : raw[i] - low[i];
             double target = Math.max(0, Math.min(100, 100 * delta / span));
-            if (filtered == null) pose[i] = (float) target;
+            if (filtered == null) pose[i] = observed[i] = (float) target;
             else {
-                double error = target - filtered[i];
-                // Attenuate landmark noise at rest, then shorten the time constant for
-                // deliberate motion. A single implausible jump gets only a small first step.
-                double tauMs = 24 + 120 / (1 + error * error / 12);
-                double step = error * -Math.expm1(-dt / tauMs);
+                double error = target - observed[i];
+                // Small alternating deviations are characteristic of landmark jitter.
+                // Don't let an old filtered target drive the hand the wrong way when
+                // the user reverses mid-motion. VisionMotion bounds the actual travel.
+                double jump = Math.abs(target - previousTarget[i]);
+                boolean jitter = jump <= 6 && error * (previousTarget[i] - observed[i]) < 0;
+                double tauMs = jitter ? 240 : 20 + 110 / (1 + error * error / 12);
+                double step = Math.abs(error) > 15 ? error : error * -Math.expm1(-dt / tauMs);
+                observed[i] = (float)(observed[i] + step);
                 double limit = MAX_PER_MS * dt;
-                if (interval <= 150 && Math.abs(target - previousTarget[i]) > 35
-                        && Math.abs(previousTarget[i] - filtered[i]) < 5) limit *= .3;
-                pose[i] = filtered[i] + (float) Math.max(-limit, Math.min(limit, step));
+                if (interval <= 150 && jump > 35 && Math.abs(previousTarget[i] - filtered[i]) < 5)
+                    limit *= .3;
+                double change = observed[i] - filtered[i];
+                pose[i] = filtered[i] + (float)Math.max(-limit, Math.min(limit, change));
             }
             previousTarget[i] = target;
         }

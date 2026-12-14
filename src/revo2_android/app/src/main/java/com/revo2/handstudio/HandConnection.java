@@ -43,6 +43,10 @@ public final class HandConnection {
         Run run = active;
         return run == null ? State.OFFLINE : run.control.state();
     }
+    public long roundTripMs() {
+        Run run=active;
+        return run==null ? -1 : run.control.roundTripMs(SshBridge.now());
+    }
     public void connect(String host, int port, String user, String password, byte[] privateKey) {
         if (active != null) return;
         String address = host == null ? "" : host.trim().toLowerCase(Locale.ROOT);

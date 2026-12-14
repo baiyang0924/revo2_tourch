@@ -155,6 +155,29 @@ class AppStateTests(unittest.TestCase):
         self.assertEqual(self.app.gate.target, [50.0] * 6)
         self.assertEqual(self.app.gate.owner, "视觉模仿")
 
+    def test_stale_future_and_pre_start_frames_do_not_drive_output(self):
+        self.app.worker = SimpleNamespace(running=True)
+        self.app.mapper = SimpleNamespace(calibrated=True)
+        self.clock.return_value = 100.1
+        self.app.toggle_follow()
+        self.app.handle_vision({"type":"pose", "timestamp":100.09, "pose":[80]*6, "raw":[12]*6})
+        self.assertEqual(self.app.gate.target, [24.]*6)
+        self.clock.return_value = 100.31
+        for stamp in (99.96, 100.03, 100.1, 100.5, float("nan")):
+            self.app.handle_vision({"type":"pose", "timestamp":stamp, "pose":[80]*6, "raw":[12]*6})
+        self.assertEqual(self.app.gate.target, [24.]*6)
+        self.app.handle_vision({"type":"pose", "timestamp":100.3, "pose":[35]*6, "raw":[12]*6})
+        self.app.handle_vision({"type":"pose", "timestamp":100.2, "pose":[80]*6, "raw":[12]*6})
+        self.assertEqual(self.app.gate.target, [35.]*6)
+
+    def test_output_precedes_camera_preview_work(self):
+        order = []
+        self.app.vision_events.put_nowait({"type":"frame"})
+        self.app.handle_vision = lambda event:order.append("preview")
+        self.app.gate.tick = lambda now:order.append("control")
+        self.app.tick()
+        self.assertEqual(order, ["control", "preview"])
+
     def test_switch_to_manual_cancels_old_trajectory(self):
         self.app.player.start(self._action(), self.app.gate.current, 100.0)
         self.app.was_playing = True

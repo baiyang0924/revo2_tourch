@@ -85,4 +85,16 @@ public class VisionMapperTest {
         // Sustained input gets the full speed budget on subsequent samples.
         assertEquals(33 * VisionMapper.MAX_PER_MS, m.map(raw, 1056)[2] - first[2], .001);
     }
+
+    @Test public void slowCaptureDoesNotFeedASecondSlewLimiterIntoMotion() {
+        VisionMapper m = new VisionMapper();
+        m.startAt(new float[6], 0);
+        double[] closed = {35,5,90,90,90,90};
+        assertEquals(22, m.map(closed, 200)[2], .001);
+        assertTrue(m.followTarget()[2] > 95);
+        m.map(closed, 400);
+        assertTrue(m.followTarget()[2] > 99);
+        m.map(new double[]{35,5,5,5,5,5}, 600);
+        assertTrue(m.followTarget()[2] < 5);
+    }
 }

@@ -50,7 +50,7 @@ import java.util.concurrent.atomic.AtomicReference;
 final class TeachingCamera implements LifecycleOwner {
     interface Output {
         void previewReady();
-        void reading(VisionMapper.Reading sample, float[] points, OutputTransform coordinates, long time);
+        void reading(VisionMapper.Reading sample, float[] points, OutputTransform coordinates, VisionStats.Frame frame);
         void error(String message);
     }
 
@@ -100,6 +100,9 @@ final class TeachingCamera implements LifecycleOwner {
     @Override public Lifecycle getLifecycle() { return lifecycle; }
 
     void start(String id) {
+        // Load the model on the same worker as inference, in parallel with CameraX
+        // startup. No frame is held open to initialize the detector.
+        worker.execute(this::prepareDetector);
         lifecycle.setCurrentState(Lifecycle.State.RESUMED);
         displays.registerDisplayListener(rotationListener, main);
         view.getPreviewStreamState().observe(this, stream -> {
@@ -113,6 +116,17 @@ final class TeachingCamera implements LifecycleOwner {
                 view.post(() -> { if (!closed) bind(id); });
             } catch (Exception e) { fail("无法启动手机摄像头，请检查相机权限。"); }
         }, main::post);
+    }
+
+    private void prepareDetector() {
+        if (closed) return;
+        try {
+            BaseOptions base = BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build();
+            detector = HandLandmarker.createFromOptions(activity, HandLandmarker.HandLandmarkerOptions.builder()
+                    .setBaseOptions(base).setRunningMode(RunningMode.VIDEO).setNumHands(2).build());
+        } catch (RuntimeException | LinkageError e) {
+            main.post(() -> { if (!closed) fail("手部识别未能运行，请重新开启镜头。"); });
+        }
     }
 
     private void bind(String id) {
@@ -142,6 +156,8 @@ final class TeachingCamera implements LifecycleOwner {
             preview.setSurfaceProvider(view.getSurfaceProvider());
             analysis = new ImageAnalysis.Builder().setTargetRotation(rotation)
                     .setTargetResolution(new Size(480, 360))
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                    .setOutputImageRotationEnabled(true)
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build();
             analysis.setAnalyzer(worker, this::analyze);
             UseCaseGroup group = new UseCaseGroup.Builder().setViewPort(viewport)
@@ -155,23 +171,19 @@ final class TeachingCamera implements LifecycleOwner {
 
     private void analyze(ImageProxy frame) {
         try {
-            if (closed) return;
+            if (closed || detector == null) return;
             long now = SystemClock.elapsedRealtime();
             long sensorMs = frame.getImageInfo().getTimestamp() / 1_000_000;
             // Some Camera2 devices use a different monotonic origin. Preserve elapsed frame age.
             clockOffset = Math.min(clockOffset, now - sensorMs);
             long time = Math.min(now, sensorUsesElapsedTime ? sensorMs : sensorMs + clockOffset);
-            if (now - time > VisionPanel.TRACK_TIMEOUT_MS || sensorMs <= lastModelTime) return;
-            if (detector == null) {
-                BaseOptions base = BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build();
-                detector = HandLandmarker.createFromOptions(activity, HandLandmarker.HandLandmarkerOptions.builder()
-                        .setBaseOptions(base).setRunningMode(RunningMode.VIDEO).setNumHands(2).build());
-            }
-            if (closed || SystemClock.elapsedRealtime() - time > VisionPanel.TRACK_TIMEOUT_MS) return;
+            if (now - time >= VisionPanel.TRACK_TIMEOUT_MS || sensorMs <= lastModelTime) return;
             OutputTransform transform = coordinates.getOutputTransform(frame);
             Bitmap source = frame.toBitmap();
             int rotation = frame.getImageInfo().getRotationDegrees();
             Bitmap upright = source;
+            // CameraX normally delivers upright RGBA in a single native pass.
+            // Honor a residual transform if a camera still supplies one.
             if (rotation != 0) {
                 Matrix rotate = new Matrix();
                 rotate.setRotate(rotation);
@@ -180,10 +192,14 @@ final class TeachingCamera implements LifecycleOwner {
             }
             VisionMapper.Reading reading = null;
             float[] points = null;
+            VisionStats.Frame timing;
             int w = upright.getWidth(), h = upright.getHeight();
             try (MPImage input = new BitmapImageBuilder(upright).build()) {
+                long before = SystemClock.elapsedRealtime();
+                if (closed || before - time >= VisionPanel.TRACK_TIMEOUT_MS) return;
                 lastModelTime = sensorMs;
                 HandLandmarkerResult result = detector.detectForVideo(input, sensorMs);
+                timing = new VisionStats.Frame(time, now, SystemClock.elapsedRealtime() - before, sensorUsesElapsedTime);
                 int index = tracker.select(result.handedness(), result.landmarks(), time);
                 if (index >= 0) {
                     List<NormalizedLandmark> imagePoints = result.landmarks().get(index);
@@ -213,7 +229,7 @@ final class TeachingCamera implements LifecycleOwner {
             final float[] landmarks = points;
             // CameraX limits the input queue. Also coalesce completed detections when
             // the UI is busy, so it cannot replay a backlog of older hand movements.
-            if (newestResult.getAndSet(() -> output.reading(sample, landmarks, transform, time)) == null) {
+            if (newestResult.getAndSet(() -> output.reading(sample, landmarks, transform, timing)) == null) {
                 main.post(() -> {
                     Runnable result = newestResult.getAndSet(null);
                     if (!closed && result != null) result.run();

@@ -17,8 +17,10 @@ from control import OutputGate, valid_pose
 from motion import Frame, Gesture, Library, Playback, Recorder
 from keyframe_table import KeyframeTable
 from transport import Transport
+from vision_stream import LatestVisionEvents, VisionRates
 
 HERE = Path(__file__).resolve().parent
+VERSION = '2026.12.14'
 DATA = HERE / 'data'
 BG = '#edf2f6'
 PANEL = '#ffffff'
@@ -133,7 +135,9 @@ class App:
         self.root = root
         DATA.mkdir(exist_ok=True)
         self.events = queue.Queue()
-        self.vision_events = queue.Queue(maxsize=8)
+        self.vision_events = LatestVisionEvents()
+        self.vision_rates = VisionRates()
+        self._next_rates = 0.
         self.settings = self._load_settings()
         self.library = Library(DATA / 'gestures.json')
         # This hand reports 130 deg/s over 81 deg travel for the four fingers
@@ -170,7 +174,7 @@ class App:
         # Stable density on high-DPI laptops; do not let a point-size scale make
         # the six-axis controls larger than the available desktop.
         root.tk.call('tk', 'scaling', 1.25)
-        root.title('灵巧手工作台 · 控制与示教')
+        root.title(f'灵巧手工作台 · 控制与示教  {VERSION}')
         root.configure(bg=BG)
         width = min(1450, root.winfo_screenwidth()-70)
         height = min(930, root.winfo_screenheight()-90)
@@ -344,7 +348,7 @@ class App:
         self.camera_label=label(card,'CAMERA OFF\n\n开启摄像头后，将右手完整放入画面。\n掌心或手背均可尝试；保持光线均匀、关节可见。',14,MUTED,justify='center')
         self.camera_label.pack(fill='both',expand=True,padx=14,pady=5)
         self.vision_status=label(card,'尚未开启摄像头',10,BLUE);self.vision_status.pack(anchor='w',padx=16,pady=8)
-        self.vision_rate=label(card,'识别帧率：等待摄像头 · 短暂丢手保持，3 秒内恢复自动续接',9,MUTED)
+        self.vision_rate=label(card,'',9,MUTED)
         self.vision_rate.pack(anchor='w',padx=16,pady=(0,6))
         row=tk.Frame(card,bg=PANEL);row.pack(fill='x',padx=14,pady=(0,10))
         for text,key in [('① 张开基准','open'),('② 握拳 / 竖弯','fist'),('③ 拇指伸直横收','thumb_in')]:
@@ -409,6 +413,17 @@ class App:
         if int(self.logbox.index('end-1c').split('.')[0])>300: self.logbox.delete('1.0','50.0')
         self.logbox.see('end');self.logbox.configure(state='disabled');self.status.configure(text=msg[:110])
 
+    def focus_search(self):
+        if self.active_page == '舞台演示':
+            self.search_entry.focus_set()
+            self.search_entry.selection_range(0, 'end')
+            return 'break'
+
+    def clear_search(self):
+        self.category.set('全部')
+        self.search.set('')
+        self.focus_search()
+
     def refresh_library(self):
         if not hasattr(self,'gesture_tree'): return
         selected=self.gesture_tree.selection()
@@ -421,6 +436,8 @@ class App:
             mark='◇' if len(g.frames)==1 else '≈'
             self.gesture_tree.insert('', 'end',iid=g.id,text=f'{mark}  {g.name}')
         rows=self.gesture_tree.get_children()
+        if hasattr(self,'library_count'):
+            self.library_count.configure(text=f'{len(rows)} / {len(gestures)}')
         if rows:
             item=selected[0] if selected and selected[0] in rows else rows[0]
             self.gesture_tree.selection_set(item)
@@ -437,8 +454,8 @@ class App:
             self.selected_title.configure(text=g.name)
             self.selected_desc.configure(text=f'{g.description}\n{len(g.frames)} 帧 · 编排 {sum(f.duration for f in g.frames):.1f} 秒 · 播放自动限速')
         else:
-            self.selected_title.configure(text='请选择一个手势')
-            self.selected_desc.configure(text='')
+            self.selected_title.configure(text='没有匹配的手势')
+            self.selected_desc.configure(text='请修改关键字或点击“清空”恢复全部手势。')
 
     def set_sliders(self,pose):
         self._updating_sliders=True
@@ -703,6 +720,7 @@ class App:
         self.log('正在直连机器人并进行只读位置检查…')
 
     def disconnect(self,silent=False):
+        self.vision_rates = VisionRates()
         self.clear_source();self.gate.disconnect();self.gate.simulation=True
         self.armed.set(False);self.arm_pending=False;self.transport.close()
         self.mode_text.configure(text='●  离线预览',fg=ACCENT);self.connect_btn.configure(state='normal')
@@ -780,10 +798,12 @@ class App:
                 mode='位置＋时间 · 50 Hz 连续输出' if event.get('control_mode')=='position_time' else '位置＋速度控制'
                 self.log(f'右手只读检查通过；{mode}。尚未启用电机输出。')
         elif kind=='timing':
+            self.vision_rates.output(event,time.monotonic())
             self.output_rate.configure(text=f'实测命令输出：{event["hz"]:.1f} Hz  ·  最近最大间隔 {event["max_gap_ms"]:.1f} ms')
         elif kind=='motion_stopped':
             self.hold_interrupted_motion(event)
         elif kind in ('error','disconnected'):
+            self.vision_rates = VisionRates()
             self.clear_source();self.gate.disconnect();self.armed.set(False);self.arm_pending=False
             self.connect_btn.configure(state='normal');self.refresh_arm_button()
             self.mode_text.configure(text='●  连接异常 · 输出关闭',fg='#9b342d')
@@ -836,8 +856,11 @@ class App:
         from vision import Mapper, CameraWorker
         if self.mapper is None:
             self.mapper = Mapper(path=DATA/'calibration.json')
-        self.vision_events = queue.Queue(maxsize=8)
+        self.refresh_calibration()
+        self.vision_events = LatestVisionEvents()
+        self.vision_rates = VisionRates()
         self.latest_vision = 0
+        self._vision_frame_after = 0.
         self.latest_raw = None
         self.raw_history.clear()
         worker = CameraWorker(events=self.vision_events, mapper=self.mapper, camera_device=device)
@@ -853,6 +876,8 @@ class App:
         worker = self.worker
         self._camera_stopping = True
         self.clear_source()
+        self.vision_rates = VisionRates()
+        self.camera_image = None
         self.latest_vision = 0
         self.latest_raw = None
         self.raw_history.clear()
@@ -889,7 +914,23 @@ class App:
             self.log('开始模仿前，请依次完成张开、握拳 / 竖弯、拇指伸直横收三步校准。');return
         if not self.can_command():return
         self.clear_source();self.following=True
+        self._vision_frame_after=time.monotonic()
         self.follow_button.configure(text='停止模仿');self.log('正在模仿右手；短暂丢手保持姿态，3 秒内恢复自动平滑续接。')
+
+    def refresh_calibration(self):
+        if not hasattr(self,'calibration_buttons'):return
+        samples=self.mapper.samples
+        for key,btn in self.calibration_buttons.items():
+            btn.configure(bg='#e3f5ec' if key in samples else EDGE,fg='#15634e' if key in samples else FG)
+        if self.mapper.calibrated:
+            tip='标定完成，可开始模仿。点击①会停止模仿并重新标定。'
+        elif 'open' not in samples:
+            tip='请先伸直五指，保持手掌完整入镜，再点①。'
+        elif 'fist' not in samples:
+            tip='请弯曲拇指和其余四指，再点②。'
+        else:
+            tip='请将拇指伸直并向掌心横收，再点③。'
+        self.calibration_hint.configure(text=f'已标定 {len(samples)}/3   ·   {tip}')
 
     def calibrate(self,name):
         if self.mapper is None or self.latest_raw is None or time.monotonic()-self.latest_vision>.5:
@@ -897,6 +938,9 @@ class App:
         self.clear_source();self.gate.stop()
         samples=[raw for stamp,raw in self.raw_history if time.monotonic()-stamp<.35]
         self.mapper.calibrate(name,samples or self.latest_raw);self.mapper.save()
+        self.raw_history.clear()
+        self.latest_raw=None
+        self.refresh_calibration()
         self.log({'open':'张开基准已保存','fist':'弯曲终点已保存','thumb_in':'拇指横收终点已保存'}[name])
 
     def toggle_record(self):
@@ -932,19 +976,19 @@ class App:
         if self.worker is None or self._camera_stopping:return
         kind=event.get('type')
         if kind=='frame':
+            self.vision_rates.frame(event)
             if not self.camera_label.winfo_ismapped():
                 return
             try:
-                if hasattr(self,'vision_rate'):
-                    self.vision_rate.configure(text=f'实测识别：{event.get("fps",0):.1f} 帧/秒 · 丢手保持，3 秒内恢复自动续接')
                 from PIL import Image,ImageTk
                 im=Image.fromarray(event['rgb'])
                 im.thumbnail((max(320,self.camera_label.winfo_width()),max(180,self.camera_label.winfo_height())))
                 self.camera_image=ImageTk.PhotoImage(im);self.camera_label.configure(image=self.camera_image,text='')
             except Exception as e:self.log(f'画面显示失败：{e}')
         elif kind=='pose':
-            timestamp=event.get('timestamp',time.monotonic())
-            if time.monotonic()-timestamp>.25:return
+            timestamp=event.get('timestamp')
+            if (timestamp is None or not math.isfinite(timestamp) or timestamp <= self.latest_vision
+                    or not 0 <= time.monotonic()-timestamp <= .18):return
             # A returning frame must not bypass the long-loss limit merely
             # because queue draining happens before the watchdog below.
             if self.following and timestamp-self.latest_vision>=3.0:
@@ -986,7 +1030,6 @@ class App:
                 except queue.Empty:break
                 if event.get('type')=='frame':latest_frame=event
                 else:self.handle_vision(event)
-            if latest_frame is not None:self.handle_vision(latest_frame)
             now=time.monotonic()
             if self.following and now-self.latest_vision>=3.0:
                 self.clear_source()
@@ -1013,6 +1056,12 @@ class App:
                 self._previewing_gesture=False
                 self.play_label.configure(text='预览结束 · '+self.player.label if preview_only else '演示结束 · 保持最后姿态')
             changed=self.gate.tick(now)
+            # Dispatch the latest command before doing any PIL/Tk video work.
+            if latest_frame is not None:self.handle_vision(latest_frame)
+            if self.active_page=='视觉手套' and now>=self._next_rates:
+                text,stale=self.vision_rates.describe(time.monotonic(), self.gate.armed)
+                self.vision_rate.configure(text=text,fg='#9b481e' if stale else BLUE)
+                self._next_rates=now+.25
             if self.recording:
                 self.recorder.sample(self.gate.current,now)
                 elapsed=now-self.record_started;self.record_button.configure(text=f'■  保存  {elapsed:.1f}s')

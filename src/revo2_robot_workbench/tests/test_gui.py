@@ -23,6 +23,12 @@ class GUIBuildTest(unittest.TestCase):
             try:
                 for name in ui.pages:
                     ui.show_page(name);root.update_idletasks()
+                ui.show_page('舞台演示')
+                ui.search.set('没有匹配这一条')
+                self.assertFalse(ui.gesture_tree.get_children())
+                self.assertTrue(ui.library_count.cget('text').startswith('0 / '))
+                ui.clear_search()
+                self.assertEqual(len(ui.gesture_tree.get_children()),len(ui.library.gestures()))
                 before=len(ui.library.gestures())
                 ui.set_sliders([10,20,30,40,50,60])
                 ui.add_frame();ui.edit_name.set('离线界面测试');ui.save_editor(False)

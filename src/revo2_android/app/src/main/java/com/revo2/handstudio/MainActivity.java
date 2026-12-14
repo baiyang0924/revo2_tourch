@@ -399,6 +399,7 @@ public final class MainActivity extends Activity implements HandConnection.Liste
             public void onHold(){if(!handlingAlignment && connection.state()==HandConnection.State.ARMED)connection.hold();}
             public void onCameraClosed(){finishRecording();}
             public double[] followBaseline(){return target.clone();}
+            public long roundTripMs(){return connection.roundTripMs();}
             public void onFollowStep(float[] sample){
                 if(!foreground || !canFollow() || sample==null || sample.length!=6)return;
                 for(float x:sample)if(!Float.isFinite(x)||x<0||x>100)return;

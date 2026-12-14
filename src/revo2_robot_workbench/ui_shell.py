@@ -42,7 +42,7 @@ def install(m):
         header=tk.Frame(main,bg=PANEL,highlightbackground=EDGE,highlightthickness=1);header.pack(fill='x')
         top=tk.Frame(header,bg=PANEL);top.pack(fill='x',padx=20,pady=(13,3))
         L(top,'控制与示教',13,FG,True).pack(side='left')
-        L(top,'REVO 2 右手',9,MUTED).pack(side='left',padx=12)
+        L(top,f'REVO 2 右手   /   {m.VERSION}',9,MUTED).pack(side='left',padx=12)
         self.mode_text=L(top,'●  离线预览',11,ACCENT,True);self.mode_text.pack(side='right')
         L(top,'设备状态',10,MUTED).pack(side='right',padx=(0,10))
         bar=tk.Frame(header,bg=PANEL);bar.pack(fill='x',padx=20,pady=(2,12))
@@ -113,9 +113,15 @@ def install(m):
         # alongside it.  The viewport grows with the window; the library and
         # axis inspector retain a predictable, usable width.
         bank=tk.Frame(area,bg=PANEL,width=210,highlightbackground=EDGE,highlightthickness=1);bank.pack(side='right',fill='y',padx=(10,0));bank.pack_propagate(False)
-        L(bank,'手势库',13,FG,True).pack(anchor='w',padx=14,pady=(13,2))
+        library_heading=tk.Frame(bank,bg=PANEL);library_heading.pack(fill='x',padx=12,pady=(10,4))
+        L(library_heading,'手势库',13,FG,True).pack(side='left')
+        self.library_count=L(library_heading,'',9,MUTED);self.library_count.pack(side='right')
         self.search=tk.StringVar();self.search.trace_add('write',lambda *a:self.refresh_library())
-        ttk.Entry(bank,textvariable=self.search).pack(fill='x',padx=12,pady=(0,7))
+        search_row=tk.Frame(bank,bg=PANEL);search_row.pack(fill='x',padx=12,pady=(0,7))
+        B(search_row,'清空',self.clear_search,padx=6,pady=4).pack(side='right',padx=(4,0))
+        self.search_entry=ttk.Entry(search_row,textvariable=self.search)
+        self.search_entry.pack(side='left',fill='x',expand=True)
+        self.root.bind('<Control-f>',lambda event:self.focus_search())
         self.category=tk.StringVar(value='全部');self.categories=ttk.Combobox(bank,textvariable=self.category,values=['全部'],state='readonly')
         self.categories.pack(fill='x',padx=12,pady=(0,7));self.categories.bind('<<ComboboxSelected>>',lambda e:self.refresh_library())
         self.preview_button=B(bank,'预览选中手势',self.preview_selected,'primary',pady=7)
@@ -191,8 +197,8 @@ def install(m):
 
     def vision(self,page):
         L(page,'视觉示教',17,FG,True).pack(anchor='w')
-        L(page,'摄像头获取右手关键点；完成三步标定后开始跟随。',10,MUTED).pack(anchor='w',pady=(3,10))
-        note=L(page,'录制保存六轴目标与时间，不保存摄像头视频。',9,MUTED,justify='left');note.pack(side='bottom',anchor='w',pady=(5,0))
+        L(page,'短暂丢手时保持姿态，3 秒内重新识别可平滑续接。',10,MUTED).pack(anchor='w',pady=(3,10))
+        note=L(page,'录制只保存六轴目标与时间。帧龄从电脑读到图像时算起，不含网络和机械响应。',9,MUTED,justify='left');note.pack(side='bottom',anchor='w',pady=(5,0))
         record=tk.Frame(page,bg=BG);record.pack(side='bottom',fill='x',pady=(8,0))
         self.record_name=tk.StringVar(value='我的右手示教');ttk.Entry(record,textvariable=self.record_name,width=22).pack(side='left',fill='x',expand=True,padx=(0,7))
         self.record_button=B(record,'● 开始录制',self.toggle_record,'stop',pady=7);self.record_button.pack(side='left')
@@ -202,12 +208,18 @@ def install(m):
         self.camera_picker=m.CameraPicker(row,self.settings,self.camera_choices_changed)
         self.cam_button=B(row,'开启摄像头',self.toggle_camera,pady=7,state='disabled');self.cam_button.pack(side='left',padx=(0,5))
         self.follow_button=B(row,'开始模仿',self.toggle_follow,'primary',pady=7);self.follow_button.pack(side='left')
-        L(card,'校准时暂停模仿；③ 拇指关节伸直，只向掌心横收。',9,MUTED,justify='left').pack(side='bottom',anchor='w',padx=14,pady=(2,8))
+        self.calibration_hint=L(card,'开启摄像头后读取本机标定。重新标定会停止模仿。',9,MUTED,justify='left')
+        self.calibration_hint.pack(side='bottom',anchor='w',padx=14,pady=(2,8))
         controls=tk.Frame(card,bg=PANEL);controls.pack(side='bottom',fill='x',padx=14,pady=3)
+        self.calibration_buttons={}
         for title,key in [('① 张开基准','open'),('② 握拳 / 竖弯','fist'),('③ 拇指伸直横收','thumb_in')]:
-            B(controls,title,lambda n=key:self.calibrate(n),padx=8,pady=7).pack(side='left',padx=(0,5))
-        self.vision_rate=L(card,'识别帧率：等待摄像头 · 短暂丢手保持，3 秒内恢复自动续接',9,MUTED)
-        self.vision_rate.pack(side='bottom',anchor='w',padx=14,pady=(0,3))
+            btn=B(controls,title,lambda n=key:self.calibrate(n),padx=8,pady=7)
+            btn.pack(side='left',padx=(0,5))
+            self.calibration_buttons[key]=btn
+        self.vision_rate=L(card,self.vision_rates.describe(time.monotonic(),False)[0],10,ACCENT,True,
+                           anchor='w',padx=10,pady=6)
+        self.vision_rate.configure(bg='#eef0fd')
+        self.vision_rate.pack(side='bottom',fill='x',padx=14,pady=(0,4))
         self.vision_status=L(card,'尚未开启摄像头',10,ACCENT);self.vision_status.pack(side='bottom',anchor='w',padx=14,pady=(0,3))
         self.camera_label=L(card,'摄像头未开启\n\n开启后将右手完整放入画面，保持光线均匀。',13,MUTED,justify='center')
         self.camera_label.pack(fill='both',expand=True,padx=14,pady=3)

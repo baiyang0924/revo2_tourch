@@ -18,6 +18,21 @@ class ContinuityTests(unittest.TestCase):
     def test_initial_left_is_never_acquired(self):
         self.assertIsNone(RightHandTracker().select(result('Left'),0))
 
+    def test_two_right_hands_cannot_start_or_reacquire_by_confidence(self):
+        tracker=RightHandTracker()
+        pair=result(score=.98,offset=-.2)
+        other=result(score=.78,offset=.2)
+        pair.handedness+=other.handedness
+        pair.hand_world_landmarks+=other.hand_world_landmarks
+        pair.hand_landmarks+=other.hand_landmarks
+        self.assertIsNone(tracker.select(pair,0.))
+        self.assertTrue(tracker.ambiguous)
+        self.assertIsNotNone(tracker.select(other,.03))
+        self.assertFalse(tracker.ambiguous)
+        self.assertEqual(tracker.select(pair,.06)[0],1)
+        self.assertIsNone(tracker.select(pair,1.))
+        self.assertTrue(tracker.ambiguous)
+
     def test_back_view_lower_confidence_and_brief_label_flip_keep_identity(self):
         tracker=RightHandTracker()
         self.assertEqual(tracker.select(result(),0)[0],0)

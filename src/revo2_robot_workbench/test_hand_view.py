@@ -25,13 +25,17 @@ class HandViewTests(unittest.TestCase):
         self.assertGreater(b[2],a[2]);self.assertAlmostEqual(b[1],a[1])
     def test_tk_draws_latest_target_even_when_throttled(self):
         root=tk.Tk();root.withdraw();v=HandView(root,width=500,height=500);v.pack()
+        self.addCleanup(root.destroy)
         root.deiconify();root.update();v.draw([0]*6);v.draw([0,0,100,0,0,0])
         deadline=time.monotonic()+4
-        while time.monotonic()<deadline and not v.find_withtag('scene'):
+        # The first scene can still be the initial, open pose.
+        while time.monotonic()<deadline:
             root.update();time.sleep(.01)
+            if v._drawn_pose==v.pose and (v._renderer_failed or v._presented_seq==v._seq):
+                break
         self.assertEqual(v.pose,v._drawn_pose)
+        if not v._renderer_failed:self.assertEqual(v._presented_seq,v._seq)
         self.assertTrue(v.find_withtag('scene'))
-        root.destroy()
 
     def test_official_model_each_target_axis_changes_preview(self):
         requests=queue.Queue(1);results=queue.Queue(1);stopped=threading.Event()
