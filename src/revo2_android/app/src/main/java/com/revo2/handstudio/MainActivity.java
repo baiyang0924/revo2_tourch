@@ -2,6 +2,7 @@ package com.revo2.handstudio;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.res.ColorStateList;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
@@ -28,7 +29,7 @@ public final class MainActivity extends Activity implements HandConnection.Liste
     private WorkbenchLayout workspace;
     private LinearLayout header,nav,content,tools;
     private TextView status,notice,playingLabel;
-    private Button motor,apply,liveButton,previewButton,hold,runGesture,toggleRecord;
+    private Button motor,reset,apply,liveButton,previewButton,hold,runGesture,toggleRecord;
     private HandDiagram hand, compactHand;
     private StudioStyle.ModelStage modelStage;
     private View selectedTile;
@@ -37,7 +38,10 @@ public final class MainActivity extends Activity implements HandConnection.Liste
     private ScrollView scroll;
     private VisionPanel vision;
     private DevicePanel device;
-    private AlertDialog trust;
+    private AlertDialog trust,resetDialog;
+    private static final GestureBook.Gesture RESET=new GestureBook.Gesture("reset","复位灵巧手",
+            java.util.Collections.singletonList(new GestureBook.Frame(new double[6],1.6)),false);
+    private int speedPercent=100;
     private int tab,filter;
     private boolean live=true,foreground,interactive,handlingAlignment;
     private String connectionMessage="尚未连接机器人", activityMessage="";
@@ -64,10 +68,11 @@ public final class MainActivity extends Activity implements HandConnection.Liste
                 }else{
                     double elapsed=(now-playStart)/1000.0;
                     active.sample(elapsed,pose);
-                    if(active.hardware){connection.setPose(pose);copy(pose,target);}
+                    if(active.hardware){connection.setPose(pose.clone());copy(pose,target);}
                     redraw();
                     if(active.finished()){
                         playback=null;
+                        if(active.gesture==RESET)activityMessage="复位目标已下发";
                         setPlaying(active.hardware?"动作下发完毕":"预览结束");
                         refreshActions();
                     }
@@ -94,11 +99,13 @@ public final class MainActivity extends Activity implements HandConnection.Liste
             live=saved.getBoolean("live",true);
             tab=Math.max(0,Math.min(3,saved.getInt("tab")));
             filter=saved.getInt("filter",0);
+            speedPercent=Math.max(25,Math.min(200,saved.getInt("speed",100)));
         }
         header=style.row();style.padding(header,16,2);header.setBackgroundColor(style.card);
         LinearLayout identity=style.row();style.expand(header,identity);
         product=style.text("REVO 2  /  右手",14,style.secondary,true);
-        product.setLetterSpacing(.055f);identity.addView(product);
+        product.setLetterSpacing(.055f);product.setSingleLine();
+        product.setEllipsize(android.text.TextUtils.TruncateAt.END);identity.addView(product);
         compactHand=new HandDiagram(this,false);
         style.surface(compactHand,StudioStyle.STAGE,9,false);
         identity.addView(compactHand,new LinearLayout.LayoutParams(style.dp(58),style.dp(44)));
@@ -107,7 +114,8 @@ public final class MainActivity extends Activity implements HandConnection.Liste
         status.setMinHeight(style.dp(48));style.padding(status,8,2);
         status.setOnClickListener(v->navigate(3));status.setFocusable(true);
         header.addView(status);
-        hold=style.button("停止 / 保持",this::stopAll);header.addView(hold);
+        hold=style.button("停止 / 保持",this::stopAll);
+        hold.setMinimumWidth(style.dp(100));header.addView(hold);
         workspace=new WorkbenchLayout(style,header);
         nav=workspace.nav;scroll=workspace.mainScroll;
         content=workspace.primary;tools=workspace.secondary;
@@ -134,9 +142,7 @@ public final class MainActivity extends Activity implements HandConnection.Liste
         hand=null;modelStage=null;axes=null;motor=null;apply=null;notice=null;playingLabel=null;
         liveButton=null;previewButton=null;runGesture=null;vision=null;device=null;toggleRecord=null;
         selectedTile=null;content.removeAllViews();tools.removeAllViews();
-        workspace.show(tab==1,detail!=null);
-        TextView title=style.text(TITLES[tab],30,style.ink,true);
-        style.add(content,title,0);
+        workspace.show(TITLES[tab],tab==1,detail!=null);
         switch(tab){
             case 0:buildControls();break;
             case 1:buildLibrary();showGestureDetail();break;
@@ -163,7 +169,7 @@ public final class MainActivity extends Activity implements HandConnection.Liste
     }
 
     private void updatePresentation(){
-        product.setText(workspace.rail?"灵巧手工作台  /  REVO 2 右手":"REVO 2  /  右手");
+        product.setText(workspace.rail && !workspace.compactRail?"灵巧手工作台  /  REVO 2 右手":"REVO 2  /  右手");
         if(modelStage!=null)modelStage.expand(workspace.split);
         if(vision!=null)vision.expandPreview(workspace.split);
         updateCompactHand(scroll.getScrollY());
@@ -179,6 +185,7 @@ public final class MainActivity extends Activity implements HandConnection.Liste
     private void buildControls(){
         stage(content,"目标手型");
         motor=style.button("",this::toggleMotor);style.add(content,motor,10);
+        reset=style.button("复位灵巧手",this::requestReset);style.add(content,reset,7);
         LinearLayout selector=style.row();style.surface(selector,style.tint,13,false);style.padding(selector,3,3);
         liveButton=style.button("实时控制",()->setLive(true));
         previewButton=style.button("手势预览",()->setLive(false));
@@ -195,6 +202,29 @@ public final class MainActivity extends Activity implements HandConnection.Liste
         });
         style.add(tools,axes.view,12);
         Button save=style.button("用当前姿态新建手势",()->edit(null));style.add(tools,save,10);
+    }
+
+    private void requestReset(){
+        if(!interactive || tab!=0 || resetDialog!=null || playback!=null)return;
+        if(connection.state()!=HandConnection.State.ARMED){
+            if(connection.state()==HandConnection.State.ALIGNING || connection.state()==HandConnection.State.CONNECTING)return;
+            Arrays.fill(pose,0);
+            redraw();
+            activityMessage="预览已张开。要复位实物，请先连接并启用电机。";
+            refreshActions();
+            return;
+        }
+        connection.holdIfMoving();
+        resetDialog=new AlertDialog.Builder(this).setTitle("复位灵巧手")
+                .setMessage("右手将用 1.6 秒逐步张开，六轴目标回到 0%。请确认手中没有物品，周围没有遮挡。")
+                .setNegativeButton("取消",null)
+                .setPositiveButton("确认张开",(d,w)->{
+                    if(!interactive || tab!=0 || d!=resetDialog || connection.state()!=HandConnection.State.ARMED)return;
+                    activityMessage="正在复位，可点顶部「停止 / 保持」中断";
+                    beginPlayback(RESET,target,true);
+                }).show();
+        resetDialog.setOnDismissListener(d->{if(d==resetDialog)resetDialog=null;});
+        resetDialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(connection.state()==HandConnection.State.ARMED);
     }
 
     private void toggleMotor(){
@@ -275,7 +305,7 @@ public final class MainActivity extends Activity implements HandConnection.Liste
 
     private void showGestureDetail(){
         tools.removeAllViews();runGesture=null;playingLabel=null;hand=null;modelStage=null;
-        workspace.show(true,detail!=null);
+        workspace.show(TITLES[tab],true,detail!=null);
         workspace.sideScroll.scrollTo(0,0);
         if(detail==null){
             style.add(tools,style.text("手势预览",21,style.ink,true),8);
@@ -283,13 +313,15 @@ public final class MainActivity extends Activity implements HandConnection.Liste
             return;
         }
         style.add(tools,style.text(detail.name,24,style.ink,true),4);
-        style.add(tools,style.text(frameInfo(detail),15,style.secondary,false),3);
+        if(!detail.description.isEmpty())style.add(tools,style.text(detail.description,15,style.secondary,false),3);
         stage(tools,"手势预览");
         hand.pose(detail.frames.get(0).pose);
-        playingLabel=style.text("第 1 帧",15,style.secondary,false);style.add(tools,playingLabel,8);
-        Button preview=style.button("预览完整手势",()->startPlayback(false));
+        addSpeedControl();
+        playingLabel=style.text(speedInfo(),14,style.secondary,false);style.add(tools,playingLabel,2);
+        double[] previewFrom=pose.clone();
+        Button preview=style.button("预览完整手势",()->beginPlayback(detail,previewFrom,false));
         style.paintButton(preview,true);style.add(tools,preview,8);
-        runGesture=style.button("在灵巧手上执行",()->startPlayback(true));style.add(tools,runGesture,8);
+        runGesture=style.button("在灵巧手上执行",()->beginPlayback(detail,target,true));style.add(tools,runGesture,8);
         style.add(tools,style.button("停止播放",()->{
             if(playback!=null)cancelPlayback(true);
             else if(connection.state()==HandConnection.State.ARMED)connection.hold();
@@ -299,16 +331,55 @@ public final class MainActivity extends Activity implements HandConnection.Liste
         style.add(tools,style.button("返回手势库",()->navigate(1)),6);
     }
 
-    private void startPlayback(boolean hardware){
-        if(detail==null || (hardware && connection.state()!=HandConnection.State.ARMED))return;
+    private void addSpeedControl(){
+        LinearLayout row=style.row();
+        TextView label=style.text("",16,style.ink,true);
+        style.expand(row,label);
+        SeekBar slider=new SeekBar(this);
+        slider.setContentDescription("播放速度百分比");
+        slider.setMin(25);slider.setMax(200);
+        slider.setProgress(speedPercent);slider.setKeyProgressIncrement(5);
+        slider.setThumbTintList(ColorStateList.valueOf(style.accent));
+        slider.setProgressTintList(ColorStateList.valueOf(style.accent));
+        Button normal=style.button("原速",()->slider.setProgress(100));
+        row.addView(normal);
+        style.add(tools,row,10);
+        tools.addView(slider,new LinearLayout.LayoutParams(-1,style.dp(48)));
+        Runnable update=()->{
+            label.setText(String.format(Locale.CHINA,"播放速度  %.2f×",speedPercent/100.0));
+            if(playingLabel!=null && playback==null)playingLabel.setText(speedInfo());
+        };
+        slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+            public void onStartTrackingTouch(SeekBar b){}
+            public void onStopTrackingTouch(SeekBar b){}
+            public void onProgressChanged(SeekBar b,int progress,boolean user){
+                // Snap to 5% increments so common rates are easy to hit on a phone.
+                speedPercent=((progress+2)/5)*5;
+                if(progress!=speedPercent){b.setProgress(speedPercent);return;}
+                if(playback!=null && playback.gesture==detail)
+                    playback.setRate((SystemClock.elapsedRealtime()-playStart)/1000.0,speedPercent/100.0);
+                update.run();
+            }
+        });
+        update.run();
+    }
+
+    private String speedInfo(){
+        return String.format(Locale.CHINA,"%d 帧  ·  %.1f 秒  ·  预览与实机共用倍速",detail.frames.size(),detail.seconds*100/speedPercent);
+    }
+
+    private void beginPlayback(GestureBook.Gesture gesture,double[] from,boolean hardware){
+        if(!interactive || gesture==null || (hardware && connection.state()!=HandConnection.State.ARMED))return;
         if(!hardware)connection.holdIfMoving();
-        playback=new GestureBook.Player(detail, hardware?target:pose, hardware);
+        playback=new GestureBook.Player(gesture,from,hardware);
+        if(gesture!=RESET)playback.setRate(0,speedPercent/100.0);
         playStart=lastUiTick=SystemClock.elapsedRealtime();setPlaying(hardware?"正在执行":"正在预览");
         main.removeCallbacks(tick);if(interactive)main.post(tick);refreshActions();
     }
 
     private void cancelPlayback(boolean stopHardware){
         boolean wasMoving=playback!=null && playback.hardware;
+        if(playback!=null && playback.gesture==RESET)activityMessage="复位已中断";
         playback=null;
         if(stopHardware && wasMoving && connection.state()==HandConnection.State.ARMED)connection.hold();
         if(wasMoving)setPlaying("动作已停止");
@@ -327,11 +398,17 @@ public final class MainActivity extends Activity implements HandConnection.Liste
             public boolean isAligning(){return interactive && tab==2 && live && connection.state()==HandConnection.State.ALIGNING;}
             public void onHold(){if(!handlingAlignment && connection.state()==HandConnection.State.ARMED)connection.hold();}
             public void onCameraClosed(){finishRecording();}
+            public double[] followBaseline(){return target.clone();}
+            public void onFollowStep(float[] sample){
+                if(!foreground || !canFollow() || sample==null || sample.length!=6)return;
+                for(float x:sample)if(!Float.isFinite(x)||x<0||x>100)return;
+                for(int i=0;i<6;i++)target[i]=sample[i];
+                connection.setPose(target.clone());
+            }
             public void onPose(float[] sample,boolean following){
                 if(!foreground || tab!=2 || sample==null || sample.length!=6)return;
                 for(float x:sample)if(!Float.isFinite(x)||x<0||x>100)return;
                 for(int i=0;i<6;i++)pose[i]=sample[i];
-                if(following && canFollow()){copy(pose,target);connection.setPose(target);}
                 long now=SystemClock.elapsedRealtime();
                 if(recordingStart>=0 && (recorded.isEmpty()||now-lastFrame>=100)){
                     double gap=Math.max(.02,(now-lastFrame)/1000.0);
@@ -413,6 +490,11 @@ public final class MainActivity extends Activity implements HandConnection.Liste
             if(live && tab==0 && playback==null){copy(aligned,pose);redraw();}
         }
         if(next==HandConnection.State.OFFLINE && trust!=null){trust.dismiss();trust=null;}
+        if(resetDialog!=null){
+            if(next==HandConnection.State.ARMED || next==HandConnection.State.ALIGNING)
+                resetDialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(next==HandConnection.State.ARMED);
+            else resetDialog.dismiss();
+        }
         refreshActions();
     }
 
@@ -435,8 +517,10 @@ public final class MainActivity extends Activity implements HandConnection.Liste
             String action=armed?"已启用 · 关闭电机":aligning?"对齐中 · 关闭电机":
                     state==HandConnection.State.CONNECTED?"启用电机":state==HandConnection.State.CONNECTING?"正在连接机器人":"连接机器人";
             motor.setText(action);style.paintButton(motor,true);
+            reset.setEnabled(!aligning && state!=HandConnection.State.CONNECTING && playback==null);
+            style.paintButton(reset,false);
             style.segment(liveButton,live);style.segment(previewButton,!live);
-            apply.setVisibility(live?View.GONE:View.VISIBLE);apply.setEnabled(armed);style.paintButton(apply,false);
+            apply.setVisibility(live?View.GONE:View.VISIBLE);apply.setEnabled(armed && playback==null);style.paintButton(apply,false);
             notice.setText(!activityMessage.isEmpty()?activityMessage:
                     !live?"拖动只预览手型，点应用后发送。":
                     armed?"拖动滑条即可控制对应手指。":
@@ -465,6 +549,7 @@ public final class MainActivity extends Activity implements HandConnection.Liste
     }
     @Override protected void onPause(){
         interactive=false;main.removeCallbacks(tick);
+        if(resetDialog!=null){resetDialog.dismiss();resetDialog=null;}
         if(playback!=null && playback.hardware)cancelPlayback(true);
         if(vision!=null)vision.cancelFollow();
         connection.holdIfMoving();
@@ -481,6 +566,7 @@ public final class MainActivity extends Activity implements HandConnection.Liste
     @Override protected void onSaveInstanceState(Bundle out){
         super.onSaveInstanceState(out);out.putDoubleArray("draft",pose.clone());out.putBoolean("live",live);
         out.putInt("tab",tab);out.putInt("filter",filter);
+        out.putInt("speed",speedPercent);
     }
     @Override public void onBackPressed(){
         if(tab==1 && detail!=null){navigate(1);return;}

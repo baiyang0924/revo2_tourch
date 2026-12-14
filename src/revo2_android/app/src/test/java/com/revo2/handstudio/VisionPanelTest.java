@@ -16,6 +16,7 @@ import android.widget.Button;
 import android.widget.ListView;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
@@ -61,6 +62,38 @@ public class VisionPanelTest {
             shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(20));
             panel.onReading(new VisionMapper.Reading(angles,true), SystemClock.elapsedRealtime(),true);
         }
+    }
+
+    @Test public void interpolatesBetweenCapturesWithoutRecordingSyntheticFramesAndDropsPendingMotion() {
+        Activity a = Robolectric.buildActivity(Activity.class).setup().get();
+        VisionPanel.Listener listener = mock(VisionPanel.Listener.class);
+        when(listener.canFollow()).thenReturn(true);
+        when(listener.followBaseline()).thenReturn(new double[6]);
+        VisionPanel panel = openPanel(a, listener);
+        samples(panel, OPEN);
+        clearInvocations(listener);
+        button(panel,"开始跟随").performClick();
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100));
+        panel.onReading(new VisionMapper.Reading(FIST,true), SystemClock.elapsedRealtime(),true);
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(80));
+        ArgumentCaptor<float[]> output = ArgumentCaptor.forClass(float[].class);
+        verify(listener, times(5)).onFollowStep(output.capture());
+        verify(listener, times(1)).onPose(any(float[].class),eq(true));
+        float previous = -1;
+        for (float[] pose : output.getAllValues()) {
+            assertTrue(pose[2] > previous && pose[2] - previous <= 4.401);
+            previous = pose[2];
+        }
+        clearInvocations(listener);
+        panel.onReading(null, SystemClock.elapsedRealtime(), false);
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100));
+        verify(listener, never()).onFollowStep(any());
+        panel.onReading(new VisionMapper.Reading(FIST,true), SystemClock.elapsedRealtime(),true);
+        button(panel,"停止跟随").performClick();
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500));
+        verify(listener, never()).onFollowStep(any());
+        verify(listener).onHold();
+        panel.stop();
     }
 
     @Test public void briefLossHoldsOnceAndTwoFreshFramesResumeWithoutAnotherTap() {

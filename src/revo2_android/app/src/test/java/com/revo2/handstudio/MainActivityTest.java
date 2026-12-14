@@ -259,6 +259,72 @@ public class MainActivityTest {
         verify(connection,never()).arm();
     }
 
+    @Test public void offlineResetOnlyUpdatesThePreviewAndNeverArms() {
+        SeekBar index=(SeekBar)require(root,"食指目标百分比");
+        setAxis(index,65);
+        require(root,"复位灵巧手").performClick();
+        assertEquals(0,index.getProgress());
+        verify(connection,never()).arm();
+        verify(connection,never()).setPose(any());
+    }
+
+    @Test public void physicalResetIsConfirmedGradualAndInterruptible(){
+        when(connection.state()).thenReturn(HandConnection.State.ARMED);
+        app.onState(HandConnection.State.ARMED,"",new double[]{5,10,64,30,20,10});
+        require(root,"复位灵巧手").performClick();
+        AlertDialog prompt=ShadowAlertDialog.getLatestAlertDialog();
+        verify(connection,never()).setPose(any());
+        prompt.getButton(AlertDialog.BUTTON_NEGATIVE).performClick();
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        verify(connection,never()).setPose(any());
+        require(root,"复位灵巧手").performClick();
+        ShadowAlertDialog.getLatestAlertDialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(800));
+        assertEquals(32,((SeekBar)require(root,"食指目标百分比")).getProgress(),1);
+        require(root,"停止 / 保持").performClick();
+        verify(connection).hold();
+        clearInvocations(connection);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(2));
+        verify(connection,never()).setPose(any());
+        require(root,"复位灵巧手").performClick();
+        ShadowAlertDialog.getLatestAlertDialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(1700));
+        verify(connection).setPose(new double[6]);
+        assertEquals(0,((SeekBar)require(root,"食指目标百分比")).getProgress());
+    }
+
+    @Test public void gestureSpeedAffectsPreviewAndPhysicalExecutionWithoutEditingFrames(){
+        when(connection.state()).thenReturn(HandConnection.State.ARMED);
+        app.onState(HandConnection.State.ARMED,"",new double[6]);
+        require(root,"手势").performClick();
+        GestureBook.Gesture fist=app.book.builtin.stream().filter(g->g.id.equals("builtin.fist")).findFirst().get();
+        View tile=require(root,fist.name);
+        while(!tile.isClickable())tile=(View)tile.getParent();
+        tile.performClick();
+        SeekBar rate=(SeekBar)require(root,"播放速度百分比");
+        setAxis(rate,51);
+        assertEquals(50,rate.getProgress());
+        require(root,"播放速度  0.50×");
+        require(root,"预览完整手势").performClick();
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(800));
+        double[] pose=ReflectionHelpers.getField(app,"pose");
+        assertEquals(20,pose[2],1);
+        verify(connection,never()).setPose(any());
+        setAxis(rate,200);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200));
+        assertEquals(40,pose[2],1);
+        require(root,"在灵巧手上执行").performClick();
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(400));
+        ArgumentCaptor<double[]> sent=ArgumentCaptor.forClass(double[].class);
+        verify(connection,atLeastOnce()).setPose(sent.capture());
+        assertEquals(40,sent.getValue()[2],1);
+        require(root,"原速").performClick();
+        assertEquals(100,rate.getProgress());
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(400));
+        assertEquals(60,pose[2],1);
+        assertEquals(1.6,fist.seconds,0);
+    }
+
     @Test public void liveAndPreviewRouteUserChangesToDifferentCommands() {
         when(connection.state()).thenReturn(HandConnection.State.ARMED);
         app.onState(HandConnection.State.ARMED, "测试设备", new double[]{1, 2, 3, 4, 5, 6});
@@ -297,9 +363,28 @@ public class MainActivityTest {
         View row = require(root, saved.name);
         while (!row.isClickable()) row = (View) row.getParent();
         assertTrue(row.performClick());
+        setAxis((SeekBar)require(root,"播放速度百分比"),25);
         require(root,"预览完整手势").performClick();
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1));
+        require(root,"正在预览");
         verify(connection,never()).setPose(any(double[].class));
         assertFalse(require(root,"启用电机后可执行").isEnabled());
+    }
+
+    @Test public void continuousGestureCanChangeSpeedWhenSwitchingLayouts(){
+        require(root,"手势").performClick();
+        require(root,"连续动作").performClick();
+        View tile=require(root,"小人 · 太空步");
+        while(!tile.isClickable())tile=(View)tile.getParent();
+        tile.performClick();
+        require(root,"预览完整手势").performClick();
+        require(root,"平板版").performClick();
+        resize(1024,768);
+        setAxis((SeekBar)require(root,"播放速度百分比"),150);
+        require(root,"播放速度  1.50×");
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(4));
+        require(root,"预览结束");
+        verify(connection,never()).setPose(any());
     }
 
     @Test public void visionRecoversFromBridgeAlignmentUsingPhysicalPoseAndRejectsPreAlignmentFrames() {

@@ -15,6 +15,7 @@ import java.util.Locale;
 final class GestureEditor {
     private final MainActivity activity;
     private final StudioStyle s;
+    private final WorkbenchLayout.Mode layoutMode;
     private final ArrayList<GestureBook.Frame> frames=new ArrayList<>();
     private final double[] pose;
     private final String id;
@@ -29,6 +30,7 @@ final class GestureEditor {
 
     GestureEditor(MainActivity host, GestureBook.Gesture original, double[] current) {
         activity=host; s=host.style; pose=current.clone();
+        layoutMode=WorkbenchLayout.Mode.read(host);
         id=original!=null && original.custom ? original.id : null;
         if(original!=null) frames.addAll(original.frames);
         LinearLayout box=s.column(); s.padding(box,16,8);
@@ -36,7 +38,9 @@ final class GestureEditor {
         image=new HandDiagram(host,true);
         LinearLayout editor=new LinearLayout(host){
             @Override protected void onMeasure(int width,int height){
-                boolean split=MeasureSpec.getSize(width)>=s.dp(620*Math.max(1,getResources().getConfiguration().fontScale));
+                int splitAt=layoutMode==WorkbenchLayout.Mode.TABLET?540:620;
+                boolean split=layoutMode!=WorkbenchLayout.Mode.PHONE &&
+                        MeasureSpec.getSize(width)>=s.dp(splitAt*Math.max(1,getResources().getConfiguration().fontScale));
                 int previewHeight=Math.max(s.dp(52),Math.min(s.dp(130),MeasureSpec.getSize(height)/5));
                 if((getOrientation()==HORIZONTAL)!=split || image.getLayoutParams().height!=(split?-1:previewHeight)){
                     setOrientation(split?HORIZONTAL:VERTICAL);
@@ -120,7 +124,8 @@ final class GestureEditor {
 
     private void sizeWindow(int width){
         if(width<=0)return;
-        int dialogWidth=width>=s.dp(600)?Math.min(s.dp(980),width-s.dp(48)):ViewGroup.LayoutParams.WRAP_CONTENT;
+        int maxWidth=layoutMode==WorkbenchLayout.Mode.PHONE?560:980;
+        int dialogWidth=width>=s.dp(600)?Math.min(s.dp(maxWidth),width-s.dp(48)):ViewGroup.LayoutParams.WRAP_CONTENT;
         dialog.getWindow().setLayout(dialogWidth,ViewGroup.LayoutParams.WRAP_CONTENT);
     }
 

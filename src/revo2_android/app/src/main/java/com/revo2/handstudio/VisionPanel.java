@@ -38,7 +38,10 @@ public final class VisionPanel extends LinearLayout {
     public static final int CAMERA_REQUEST = 5731;
 
     public interface Listener {
+        /** Camera observations only, including when recording a gesture. */
         void onPose(float[] pose, boolean following);
+        default double[] followBaseline() { return null; }
+        default void onFollowStep(float[] pose) {}
         boolean canFollow();
         default boolean isAligning() { return false; }
         void onHold();
@@ -62,9 +65,11 @@ public final class VisionPanel extends LinearLayout {
     private final SharedPreferences preferences;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final VisionMapper mapper = new VisionMapper();
+    private final VisionMotion motion = new VisionMotion();
+    private final Runnable move = this::moveOneStep;
     private final ArrayDeque<Sample> recent = new ArrayDeque<>();
     private final ArrayList<Lens> lenses = new ArrayList<>();
-    static final long TRACK_TIMEOUT_MS = 350;
+    static final long TRACK_TIMEOUT_MS = VisionMotion.TRACK_TIMEOUT_MS;
     private static final long CONFIRM_WINDOW_MS = 600;
     private static final long MAX_SILENCE_MS = 650;
     static final long OUTLINE_HOLD_MS = 750;
@@ -343,6 +348,7 @@ public final class VisionPanel extends LinearLayout {
     // This also handles a delayed main thread receiving a frame before its timeout callback.
     private void recover(long now) {
         if (mode != Mode.FOLLOWING) return;
+        discardMotion();
         mode = Mode.RECOVERING;
         requestedAt = now;
         validFrames = 0;
@@ -388,6 +394,25 @@ public final class VisionPanel extends LinearLayout {
     private final Runnable checkDeadline = () -> expire(SystemClock.elapsedRealtime());
     private final Runnable endWait = () -> expire(SystemClock.elapsedRealtime());
 
+    private void discardMotion() {
+        main.removeCallbacks(move);
+        motion.discard();
+    }
+
+    private void moveOneStep() {
+        long now = SystemClock.elapsedRealtime();
+        expire(now);
+        if (camera == null || mode != Mode.FOLLOWING) return;
+        if (!listener.canFollow()) {
+            if (listener.isAligning()) recover(now);
+            else cancelFollow();
+            return;
+        }
+        float[] sample = motion.step(now);
+        if (sample != null) listener.onFollowStep(sample);
+        if (motion.pending()) main.postDelayed(move, VisionMotion.TICK_MS);
+    }
+
     void onReading(VisionMapper.Reading reading, long time, boolean visibleHand) {
         if (camera == null) return;
         long now = SystemClock.elapsedRealtime();
@@ -403,6 +428,7 @@ public final class VisionPanel extends LinearLayout {
         }
         if ((mode == Mode.RECOVERING || mode == Mode.WAITING) && time < requestedAt) return;
         if (reading == null || now - time >= TRACK_TIMEOUT_MS) {
+            discardMotion();
             if (mode == Mode.RECOVERING) validFrames = 0;
             if (mode == Mode.PREVIEW && validFrames == 0 && visibleHand)
                 status.setText(reading == null ? "正在确认关节姿态，请让手掌和手腕完整入镜。" : "姿态数据延迟，正在等待新画面。");
@@ -421,6 +447,7 @@ public final class VisionPanel extends LinearLayout {
         main.removeCallbacks(checkDeadline);
         main.postDelayed(checkDeadline, silenceLimit);
         if (validFrames < 2) {
+            discardMotion();
             if (mode == Mode.PREVIEW) status.setText("正在确认右手…");
             return;
         }
@@ -429,15 +456,26 @@ public final class VisionPanel extends LinearLayout {
             while (recent.size() > 12 || recent.peekFirst().time < time - 600) recent.removeFirst();
         } else recent.clear();
         if (mode == Mode.WAITING || mode == Mode.RECOVERING) {
-            if (recoveryBaseline != null) mapper.startAt(recoveryBaseline, time);
+            float[] baseline = motion.start(recoveryBaseline != null ? recoveryBaseline : listener.followBaseline());
             recoveryBaseline = null;
             beginFollow();
+            if (baseline != null) {
+                mapper.startAt(baseline, time - interval);
+                listener.onFollowStep(baseline);
+            }
         }
         boolean following = mode == Mode.FOLLOWING;
         if (following) lastCommandAt = time;
         String message = following ? "正在跟随右手" : "已识别右手 · 预览中";
         if (mode != Mode.WAITING && !message.contentEquals(status.getText())) status.setText(message);
-        listener.onPose(mapper.map(reading.angles, time), following);
+        float[] pose = mapper.map(reading.angles, time);
+        if (following) {
+            // New detections replace the goal without restarting the output clock.
+            boolean scheduled = motion.pending();
+            if (!motion.offer(pose, interval, time, now)) main.removeCallbacks(move);
+            else if (!scheduled) main.postDelayed(move, VisionMotion.TICK_MS);
+        }
+        listener.onPose(pose, following);
     }
 
     private void calibrate() {
@@ -492,6 +530,7 @@ public final class VisionPanel extends LinearLayout {
 
     public void cancelFollow() {
         if (mode == Mode.PREVIEW) return;
+        discardMotion();
         boolean wasFollowing = mode == Mode.FOLLOWING;
         boolean waiting = mode == Mode.WAITING;
         mode = Mode.PREVIEW;

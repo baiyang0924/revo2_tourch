@@ -44,6 +44,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** The camera feeds the viewfinder directly. Only the newest available image is analyzed. */
 final class TeachingCamera implements LifecycleOwner {
@@ -59,6 +60,7 @@ final class TeachingCamera implements LifecycleOwner {
     private final LifecycleRegistry lifecycle = new LifecycleRegistry(this);
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final AtomicReference<Runnable> newestResult = new AtomicReference<>();
     private final ImageProxyTransformFactory coordinates = new ImageProxyTransformFactory();
     private final DisplayManager displays;
     private final DisplayManager.DisplayListener rotationListener = new DisplayManager.DisplayListener() {
@@ -209,7 +211,14 @@ final class TeachingCamera implements LifecycleOwner {
             }
             final VisionMapper.Reading sample = reading;
             final float[] landmarks = points;
-            main.post(() -> { if (!closed) output.reading(sample, landmarks, transform, time); });
+            // CameraX limits the input queue. Also coalesce completed detections when
+            // the UI is busy, so it cannot replay a backlog of older hand movements.
+            if (newestResult.getAndSet(() -> output.reading(sample, landmarks, transform, time)) == null) {
+                main.post(() -> {
+                    Runnable result = newestResult.getAndSet(null);
+                    if (!closed && result != null) result.run();
+                });
+            }
         } catch (RuntimeException | LinkageError e) {
             main.post(() -> { if (!closed) fail("手部识别未能运行，请重新开启镜头。"); });
         } finally { frame.close(); }
@@ -224,6 +233,7 @@ final class TeachingCamera implements LifecycleOwner {
     void stop() {
         if (closed) return;
         closed = true;
+        newestResult.set(null);
         displays.unregisterDisplayListener(rotationListener);
         lifecycle.setCurrentState(Lifecycle.State.DESTROYED);
         if (analysis != null) analysis.clearAnalyzer();

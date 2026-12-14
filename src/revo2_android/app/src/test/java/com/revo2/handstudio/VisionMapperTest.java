@@ -68,4 +68,21 @@ public class VisionMapperTest {
                 new double[]{179,0,0,0,0,0}, new double[]{-179,0,0,0,0,0}));
         assertEquals(180, Math.abs(circular[0]), .001);
     }
+
+    @Test public void dampsStationaryJitterAndOneBadFingerWithoutSlowingOtherFingers() {
+        VisionMapper m = new VisionMapper();
+        double[] raw = {35,5,47.5,47.5,47.5,47.5};
+        m.map(raw, 0);
+        for (int i = 1; i <= 30; i++) {
+            raw[2] = 47.5 + (i % 2 == 0 ? -1.7 : 1.7);
+            assertEquals(50, m.map(raw, 33 * i)[2], .6);
+        }
+        raw[2] = 90; // sudden isolated jump from 50% to 100%
+        raw[3] = 60; // deliberate 15% motion of another finger
+        float[] first = m.map(raw, 1023);
+        assertTrue(first[2] < 53);
+        assertTrue(first[3] > 56);
+        // Sustained input gets the full speed budget on subsequent samples.
+        assertEquals(33 * VisionMapper.MAX_PER_MS, m.map(raw, 1056)[2] - first[2], .001);
+    }
 }

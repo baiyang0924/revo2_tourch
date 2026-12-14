@@ -8,8 +8,10 @@ final class VisionMapper {
     private static final int[] BASES = {5, 9, 13, 17};
     private static final double[] DEFAULT_OPEN = {35, 5, 5, 5, 5, 5};
     private static final double[] DEFAULT_SPAN = {70, 75, 85, 85, 85, 85};
+    static final double MAX_PER_MS = .22;
     final double[][] anchors = new double[3][];
     private float[] filtered;
+    private final double[] previousTarget = new double[6];
     private long previousMs;
 
     static final class Reading {
@@ -121,9 +123,9 @@ final class VisionMapper {
 
     void reset() { filtered = null; }
 
-    void startAt(double[] physicalPose, long ms) {
-        filtered = new float[6];
-        for (int i = 0; i < 6; i++) filtered[i] = (float)physicalPose[i];
+    void startAt(float[] baseline, long ms) {
+        filtered = baseline.clone();
+        for (int i = 0; i < 6; i++) previousTarget[i] = baseline[i];
         previousMs = ms;
     }
 
@@ -131,7 +133,8 @@ final class VisionMapper {
         boolean personal = calibrated();
         double[] low = personal ? anchors[0] : DEFAULT_OPEN;
         float[] pose = new float[6];
-        double dt = Math.max(0, Math.min(.10, (ms - previousMs) / 1000.));
+        long interval = ms - previousMs;
+        double dt = Math.max(0, Math.min(100, interval));
         for (int i = 0; i < 6; i++) {
             double span = DEFAULT_SPAN[i];
             if (i == 0 && personal) span = angleDelta(anchors[2][0], low[0]);
@@ -140,9 +143,17 @@ final class VisionMapper {
             double target = Math.max(0, Math.min(100, 100 * delta / span));
             if (filtered == null) pose[i] = (float) target;
             else {
-                double step = (target - filtered[i]) * (1 - Math.exp(-dt / .065));
-                pose[i] = filtered[i] + (float) Math.max(-220 * dt, Math.min(220 * dt, step));
+                double error = target - filtered[i];
+                // Attenuate landmark noise at rest, then shorten the time constant for
+                // deliberate motion. A single implausible jump gets only a small first step.
+                double tauMs = 24 + 120 / (1 + error * error / 12);
+                double step = error * -Math.expm1(-dt / tauMs);
+                double limit = MAX_PER_MS * dt;
+                if (interval <= 150 && Math.abs(target - previousTarget[i]) > 35
+                        && Math.abs(previousTarget[i] - filtered[i]) < 5) limit *= .3;
+                pose[i] = filtered[i] + (float) Math.max(-limit, Math.min(limit, step));
             }
+            previousTarget[i] = target;
         }
         filtered = pose.clone();
         previousMs = ms;

@@ -30,14 +30,19 @@ final class GestureBook {
     }
 
     static final class Gesture {
-        final String id, name;
+        final String id, name, description;
         final List<Frame> frames;
         final boolean custom;
         final double seconds;
 
         Gesture(String id, String name, List<Frame> frames, boolean custom) {
+            this(id,name,frames,custom,"");
+        }
+
+        Gesture(String id, String name, List<Frame> frames, boolean custom, String description) {
             this.id=id;
             this.name=name.trim();
+            this.description=description.trim();
             this.frames=Collections.unmodifiableList(new ArrayList<>(frames));
             this.custom=custom;
             double total=0;
@@ -52,7 +57,7 @@ final class GestureBook {
         final Gesture gesture;
         final boolean hardware;
         private int frameIndex;
-        private double frameStart;
+        private double frameStart, rate=1, rateStart, offset;
         private double[] from;
 
         Player(Gesture gesture, double[] start, boolean hardware) {
@@ -61,7 +66,18 @@ final class GestureBook {
             from=start.clone();
         }
 
-        void sample(double elapsed, double[] result) {
+        // Integrate each rate over its own interval. Changing speed mid-frame
+        // must never rescale time already played, even between two UI ticks.
+        void setRate(double wallSeconds, double nextRate) {
+            if (!Double.isFinite(nextRate) || nextRate < .25 || nextRate > 2)
+                throw new IllegalArgumentException("速度需为 0.25 至 2 倍");
+            offset+=(wallSeconds-rateStart)*rate;
+            rateStart=wallSeconds;
+            rate=nextRate;
+        }
+
+        void sample(double wallSeconds, double[] result) {
+            double elapsed=offset+(wallSeconds-rateStart)*rate;
             while (frameIndex < gesture.frames.size()) {
                 Frame frame=gesture.frames.get(frameIndex);
                 if (elapsed < frameStart+frame.seconds) {
@@ -106,7 +122,7 @@ final class GestureBook {
                 for(int k=0;k<6;k++) pose[k]=axes.getDouble(k);
                 frames.add(new Frame(pose,data.getDouble("duration")));
             }
-            target.add(new Gesture(row.getString("id"),row.getString("name"),frames,custom));
+            target.add(new Gesture(row.getString("id"),row.getString("name"),frames,custom,row.optString("description","")));
         }
     }
 
