@@ -59,6 +59,10 @@ class CameraPicker:
         self.refresh_button.pack(side='left', padx=(0, 5))
 
     @property
+    def loading(self):
+        return self._loading
+
+    @property
     def selected(self):
         index = self.combo.current()
         if not self._loading and 0 <= index < len(self._devices):
@@ -78,7 +82,7 @@ class CameraPicker:
 
     def _choose(self, event):
         self.remember_selection()
-        self._changed(f'已选择「{self.combo.get()}」，点击“开启摄像头”查看画面。')
+        self._changed(f'已选择「{self.combo.get()}」，可直接开始模仿，或单独开启摄像头预览。')
 
     def set_locked(self, locked):
         self._locked = locked
@@ -119,7 +123,7 @@ class CameraPicker:
             # Explicit selection or opening the fallback replaces the preference.
             if match is not None or not self._key:
                 self.remember_selection()
-                message = f'已选择「{self.combo.get()}」，点击“开启摄像头”查看画面。'
+                message = f'已选择「{self.combo.get()}」，可直接开始模仿，或单独开启摄像头预览。'
             else:
                 message = f'上次选择的摄像头未连接，当前选中「{self.combo.get()}」。'
         elif error:

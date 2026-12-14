@@ -13,7 +13,7 @@
 ~~~powershell
 py -3.10 -m pip install --no-deps --only-binary=:all: -r packaging_windows\requirements-build.txt
 $vs = 'C:\Program Files\Microsoft Visual Studio\2022\Community\VC'
-py -3.10 -B -X utf8 packaging_windows\build.py --version 2026.12.14.1 --model models\hand_landmarker.task --out "$env:TEMP\Revo2-Win64" --vc "$vs\Tools\MSVC\14.44.35207" --sdk 'C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0' --crt "$vs\Redist\MSVC\14.44.35112\x64\Microsoft.VC143.CRT"
+py -3.10 -B -X utf8 packaging_windows\build.py --version 2026.12.14.2 --model models\hand_landmarker.task --out "$env:TEMP\Revo2-Win64" --vc "$vs\Tools\MSVC\14.44.35207" --sdk 'C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0' --crt "$vs\Redist\MSVC\14.44.35112\x64\Microsoft.VC143.CRT"
 ~~~
 
 ## 验收

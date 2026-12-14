@@ -20,7 +20,7 @@ from transport import Transport
 from vision_stream import LatestVisionEvents, VisionRates
 
 HERE = Path(__file__).resolve().parent
-VERSION = '2026.12.14.1'
+VERSION = '2026.12.14.2'
 DATA = HERE / 'data'
 BG = '#edf2f6'
 PANEL = '#ffffff'
@@ -152,11 +152,14 @@ class App:
         self.gate = OutputGate(self.transport.set_pose)
         self.worker = None
         self._camera_stopping = False
+        self._follow_opened_camera = False
         self.mapper = None
         self.latest_raw = None
         self.latest_vision = 0.0
         self.tracking = False
         self.following = False
+        self._follow_deadline = None
+        self._record_on_follow = False
         self._vision_waiting = False
         self._vision_resume = None
         self.arm_pending = False
@@ -186,7 +189,7 @@ class App:
         self._build()
         self.refresh_library()
         self.show_page('舞台演示')
-        self.log('已进入离线预览。实机连接、摄像头均由你手动开启。')
+        self.log('已进入离线预览。点击“开始模仿”可开启摄像头，实机连接和电机需手动启用。')
         if self.library.error: self.log(str(self.library.error))
         recovery=DATA/'recording_recovery.json'
         if recovery.exists():
@@ -338,7 +341,7 @@ class App:
 
     def _build_vision(self,page):
         label(page,'视觉手套 · 右手示教',18,FG,True).pack(anchor='w')
-        label(page,'本机摄像头识别；拇指横向内收与关节弯曲独立校准。',10,MUTED).pack(anchor='w',pady=(4,12))
+        label(page,'点“开始模仿”自动开启摄像头。请让一只右手完整入镜，标定可选。',10,MUTED).pack(anchor='w',pady=(4,12))
         card=tk.Frame(page,bg=PANEL);card.pack(fill='both',expand=True)
         row=tk.Frame(card,bg=PANEL);row.pack(fill='x',padx=14,pady=12)
         label(row,'摄像头').pack(side='left')
@@ -374,7 +377,7 @@ class App:
         button(row,'分享给手机',lambda:show_phone_setup(self)).pack(side='left',padx=6)
         instructions=('1. 笔记本连接机器人所在网络，填入 IP，点击“连接并读取”。\n'
                       '2. 启用电机后，默认拖动滑条即控制对应手指。选择“手势预览”可先调整模型，再点“应用手势”。\n'
-                      '3. 视觉手套：开启摄像头，完成三步校准，再开始模仿。\n'
+                      '3. 视觉示教：点击“开始模仿”，让一只右手完整入镜。可选三步标定。\n'
                       '4. 录制结束自动加入手势库；可进入编辑页调整关键帧。\n\n'
                       '连接路径：Windows → SSH → 机器人自身的 CANFD 驱动 → 右手。\n'
                       '机器人需要已有 ~/grasp/hand_canfd.py 及运行中的硬件栈。\n'
@@ -400,6 +403,7 @@ class App:
         tmp.write_text(json.dumps(values,ensure_ascii=False,indent=2),encoding='utf-8');tmp.replace(p)
 
     def show_page(self,name):
+        self.leave_vision(name)
         self.active_page=name
         for n,p in self.pages.items():
             p.pack_forget();self.nav_buttons[n].configure(bg=EDGE if n==name else BG,fg=ACCENT if n==name else MUTED)
@@ -490,7 +494,7 @@ class App:
         self.apply_button.configure(state='normal' if self.gate.armed and not live else 'disabled')
 
     def _hold_for_manual_input(self):
-        if self.player.running or self.following or self.recording or self.gate.owner != '保持':
+        if self.player.running or self.following or self.follow_pending or self.recording or self.gate.owner != '保持':
             self.clear_source(cancel_target=True)
 
     def on_slider(self,index,value):
@@ -540,6 +544,9 @@ class App:
     def clear_source(self,finish_record=True,*,cancel_target=False):
         playing_hardware=self.player.running and not self._previewing_gesture
         active=playing_hardware or self.following or self.recording or (cancel_target and self.gate.owner!='保持')
+        vision_active=self.following or self.follow_pending
+        self._follow_deadline=None
+        self._record_on_follow=False
         if self.player.running and self._previewing_gesture:
             self.play_label.configure(text='模型预览已停止')
         self.player.stop();self.following=False;self.was_playing=False;self.gate.stop()
@@ -547,11 +554,15 @@ class App:
         self._vision_waiting=False;self._vision_resume=None
         if active and self.gate.connected:self.transport.stop()
         self.follow_button.configure(text='开始模仿')
+        if vision_active:
+            self.vision_status.configure(text='已停止模仿' + (' · 仅预览' if self.worker else ''))
+            if not self.recording and self.pending_record is None:
+                self.record_button.configure(text='●  开始录制')
         if finish_record and self.recording: self.finish_record()
 
     def apply_sliders(self):
         pose=self.slider_pose()
-        if self.player.running or self.following or self.recording:self.clear_source()
+        if self.player.running or self.following or self.follow_pending or self.recording:self.clear_source()
         if self.can_command(): self.gate.set_target(pose,'手动调节')
 
     def play(self,gestures):
@@ -821,6 +832,8 @@ class App:
         elif not self.gate.armed or self.gate.recovery_id is not None:
             return
         self.gate.hold_for_readback(recovery_id, event.get('applied'))
+        if self.follow_pending:
+            self.clear_source()
         if self.player.running and not self._previewing_gesture:
             self.player.stop()
             self.was_playing=False
@@ -843,7 +856,7 @@ class App:
         if message:
             self.vision_status.configure(text=message)
 
-    def toggle_camera(self):
+    def toggle_camera(self, *, for_follow=False):
         if self._camera_stopping:
             return
         if self.worker is not None:
@@ -855,17 +868,25 @@ class App:
             return
         from vision import Mapper, CameraWorker
         if self.mapper is None:
-            self.mapper = Mapper(path=DATA/'calibration.json')
+            profile = DATA/'calibration.json'
+            try:
+                self.mapper = Mapper(path=profile)
+            except (OSError, ValueError, TypeError, AttributeError):
+                self.mapper = Mapper()
+                self.mapper.path = profile
+                self.log('个人标定无法读取，本次使用默认参数。原文件保留至下次手动标定。')
+        self.mapper.reset_filter()
         self.refresh_calibration()
         self.vision_events = LatestVisionEvents()
         self.vision_rates = VisionRates()
         self.latest_vision = 0
-        self._vision_frame_after = 0.
+        self._vision_frame_after = time.monotonic()
         self.latest_raw = None
         self.raw_history.clear()
         worker = CameraWorker(events=self.vision_events, mapper=self.mapper, camera_device=device)
         worker.start()
         self.worker = worker
+        self._follow_opened_camera = for_follow
         self.camera_picker.remember_selection()
         self.camera_picker.set_locked(True)
         self.cam_button.configure(text='关闭摄像头')
@@ -873,9 +894,13 @@ class App:
         self._save_settings()
 
     def stop_camera(self, error=None):
+        self.clear_source()
+        self._release_camera(error)
+
+    def _release_camera(self, error=None):
         worker = self.worker
         self._camera_stopping = True
-        self.clear_source()
+        self._follow_opened_camera = False
         self.vision_rates = VisionRates()
         self.camera_image = None
         self.latest_vision = 0
@@ -905,17 +930,81 @@ class App:
         if error:
             self.camera_picker.refresh(keep_status=True)
 
+    @property
+    def follow_pending(self):
+        return getattr(self, '_follow_deadline', None) is not None
+
+    def leave_vision(self, name):
+        if name == '视觉手套':
+            return
+        if self.follow_pending or self.following:
+            self.clear_source()
+            self.log('离开视觉示教，已取消模仿并保持目标。')
+        # Only release a camera automatically opened by the one-click action.
+        # A separate preview and any newer manual target belong to the user.
+        if self.worker and self._follow_opened_camera:
+            self._release_camera()
+
     def toggle_follow(self):
-        if self.following:
-            self.clear_source();self.gate.stop();self.log('已停止模仿并保持目标。');return
-        if not self.worker or not self.worker.running or time.monotonic()-self.latest_vision>.5:
-            self.log('请先开启摄像头，并让右手稳定出现在画面中。');return
-        if self.mapper is None or not self.mapper.calibrated:
-            self.log('开始模仿前，请依次完成张开、握拳 / 竖弯、拇指伸直横收三步校准。');return
-        if not self.can_command():return
-        self.clear_source();self.following=True
-        self._vision_frame_after=time.monotonic()
-        self.follow_button.configure(text='停止模仿');self.log('正在模仿右手；短暂丢手保持姿态，3 秒内恢复自动平滑续接。')
+        if self.following or self.follow_pending:
+            self.clear_source()
+            self.log('已取消模仿并保持目标。')
+            return
+        if self.closing or self.active_page != '视觉手套' or not self.can_command():
+            return
+        if self._camera_stopping:
+            self.log('正在释放摄像头，关闭后可重新开始。')
+            return
+        self.clear_source(cancel_target=True)
+        self._follow_simulation = self.gate.simulation
+        self._vision_frame_after = time.monotonic()
+        self._follow_deadline = self._vision_frame_after + 15.
+        self.follow_button.configure(text='取消等待')
+        self.vision_status.configure(text='等待右手完整入镜 · 15 秒内未识别会取消模仿')
+        self.log('等待一只右手稳定入镜，15 秒内未识别会取消模仿。')
+        self._check_follow_request()
+
+    def _check_follow_request(self):
+        """Wait for discovery on the UI loop. Never schedule a delayed activation."""
+        if not self.follow_pending:
+            return
+        if time.monotonic() >= self._follow_deadline:
+            reason = '等待右手超时，已取消模仿。请检查画面后重新开始。'
+        elif (self.closing or self.active_page != '视觉手套' or self._camera_stopping
+              or self.gate.recovery_id is not None or self._follow_simulation != self.gate.simulation
+              or (not self.gate.simulation and not (self.gate.connected and self.gate.armed))):
+            reason = '控制状态变化，已取消模仿。'
+        elif self.worker is not None:
+            if self.worker.running:
+                return
+            reason = '摄像头已停止，已取消模仿。'
+        elif self.camera_picker.loading:
+            return
+        elif self.camera_picker.selected is None:
+            reason = '未找到摄像头，已取消模仿。请连接摄像头并刷新列表。'
+        else:
+            try:
+                self.toggle_camera(for_follow=True)
+                return
+            except Exception as exc:
+                reason = f'摄像头启动失败，已取消模仿。{exc}'
+        self.clear_source()
+        self.vision_status.configure(text=reason)
+        self.log(reason)
+
+    def _start_on_right_hand(self, event):
+        self._check_follow_request()
+        if (not self.follow_pending or event['timestamp'] < self._vision_frame_after
+                or not event.get('trusted_right') or self.latest_raw is None):
+            return
+        self._follow_deadline = None
+        self.following = True
+        self.follow_button.configure(text='停止模仿')
+        mode = '离线模仿' if self.gate.simulation else '实机模仿'
+        self.log(f'{mode}已开始。短暂丢手保持姿态，3 秒内恢复可平滑续接。')
+        if self._record_on_follow:
+            self._record_on_follow = False
+            self.toggle_record()
 
     def refresh_calibration(self):
         if not hasattr(self,'calibration_buttons'):return
@@ -923,16 +1012,19 @@ class App:
         for key,btn in self.calibration_buttons.items():
             btn.configure(bg='#e3f5ec' if key in samples else EDGE,fg='#15634e' if key in samples else FG)
         if self.mapper.calibrated:
-            tip='标定完成，可开始模仿。点击①会停止模仿并重新标定。'
+            tip='点击①会停止模仿并重新标定。'
         elif 'open' not in samples:
-            tip='请先伸直五指，保持手掌完整入镜，再点①。'
+            tip='如需标定，请伸直五指后点①。标定会停止模仿。'
         elif 'fist' not in samples:
             tip='请弯曲拇指和其余四指，再点②。'
         else:
             tip='请将拇指伸直并向掌心横收，再点③。'
-        self.calibration_hint.configure(text=f'已标定 {len(samples)}/3   ·   {tip}')
+        mode = '个人参数' if self.mapper.calibrated else ('个人与默认参数' if samples else '默认参数')
+        self.calibration_hint.configure(text=f'{mode}  ·  可选标定 {len(samples)}/3  ·  {tip}')
 
     def calibrate(self,name):
+        if self.follow_pending:
+            self.clear_source()
         if self.mapper is None or self.latest_raw is None or time.monotonic()-self.latest_vision>.5:
             self.log('当前没有新鲜的右手识别数据，请将右手放入画面。');return
         self.clear_source();self.gate.stop()
@@ -946,9 +1038,16 @@ class App:
     def toggle_record(self):
         if self.pending_record is not None:self.finish_record();return
         if self.recording:self.finish_record();return
+        if self.follow_pending and self._record_on_follow:
+            self.toggle_follow()
+            return
         if not 1<=len(self.record_name.get().strip())<=120:self.log('录制名称请输入 1–120 个字符。');return
-        if not self.following:self.toggle_follow()
-        if not self.following:return
+        if not self.following:
+            if not self.follow_pending:self.toggle_follow()
+            if self.follow_pending:
+                self._record_on_follow=True
+                self.record_button.configure(text='取消录制与模仿')
+            return
         now=time.monotonic();self.recorder.start(self.gate.current,now);self.record_started=now;self.recording=True
         self.record_button.configure(text='■  停止并保存');self.log('开始录制六轴动作参数。')
 
@@ -989,6 +1088,8 @@ class App:
             timestamp=event.get('timestamp')
             if (timestamp is None or not math.isfinite(timestamp) or timestamp <= self.latest_vision
                     or not 0 <= time.monotonic()-timestamp <= .18):return
+            if not self.worker.running:
+                return
             # A returning frame must not bypass the long-loss limit merely
             # because queue draining happens before the watchdog below.
             if self.following and timestamp-self.latest_vision>=3.0:
@@ -996,7 +1097,14 @@ class App:
             self.latest_vision=timestamp;self.tracking=True
             self.latest_raw=event['raw'] if event.get('calibration_valid',True) else None
             if self.latest_raw is not None:self.raw_history.append((timestamp,list(self.latest_raw)))
-            self.vision_status.configure(text='右手连续追踪  ·  '+('正在模仿' if self.following else '仅预览')+
+            if self.follow_pending:
+                self._start_on_right_hand(event)
+                if not self.following:
+                    if self.follow_pending:
+                        self.vision_status.configure(text='等待清晰右手 · 请让整只右手和拇指入镜')
+                    return
+            state = ('离线模仿' if self.gate.simulation else '实机模仿') if self.following else '仅预览'
+            self.vision_status.configure(text='右手连续追踪  ·  '+state+
                                          ('' if self.latest_raw is not None else ' · 拇指横向暂时保持'))
             if self.following:
                 if self.gate.recovery_id is not None or timestamp < getattr(self,'_vision_frame_after',0.0):
@@ -1030,10 +1138,11 @@ class App:
                 except queue.Empty:break
                 if event.get('type')=='frame':latest_frame=event
                 else:self.handle_vision(event)
+            self._check_follow_request()
             now=time.monotonic()
             if self.following and now-self.latest_vision>=3.0:
                 self.clear_source()
-                self.log('右手离开超过 3 秒，已结束模仿并保存录制；连接仍保留，可重新开始。')
+                self.log('右手离开超过 3 秒，已结束模仿。点击“开始模仿”可重新进入。')
             elif self.following and now-self.latest_vision>.18 and not getattr(self,'_vision_waiting',False):
                 self.gate.stop()
                 if self.gate.connected:self.transport.stop()

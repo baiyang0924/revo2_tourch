@@ -136,6 +136,7 @@ class AppStateTests(unittest.TestCase):
         self.assertIsNotNone(self.app.pending_record)
 
     def test_switch_to_vision_cancels_old_target_before_first_camera_pose(self):
+        self.app.active_page = '视觉手套'
         self.app.player.start(self._action(), self.app.gate.current, 100.0)
         self.app.was_playing = True
         self.app.gate.set_target([80] * 6, "动作播放")
@@ -143,7 +144,8 @@ class AppStateTests(unittest.TestCase):
         self.app.mapper = SimpleNamespace(calibrated=True)
         self.clock.return_value = 100.1
         self.app.toggle_follow()
-        self.assertTrue(self.app.following)
+        self.assertTrue(self.app.follow_pending)
+        self.assertFalse(self.app.following)
         self.assertFalse(self.app.player.running)
         self.assertFalse(self.app.was_playing)
         self.assertEqual(self.app.gate.target, [24.0] * 6)
@@ -151,22 +153,25 @@ class AppStateTests(unittest.TestCase):
         self.assertEqual(self.app.gate.current, [24.0] * 6)
         self.app.transport.set_pose.assert_not_called()
         self.app.handle_vision({"type": "pose", "pose": [50] * 6, "raw": [10] * 6,
-                                "timestamp": 100.1, "confidence": 0.95})
+                                "timestamp": 100.1, "confidence": 0.95, "trusted_right": True})
+        self.assertTrue(self.app.following)
+        self.assertFalse(self.app.follow_pending)
         self.assertEqual(self.app.gate.target, [50.0] * 6)
         self.assertEqual(self.app.gate.owner, "视觉模仿")
 
     def test_stale_future_and_pre_start_frames_do_not_drive_output(self):
+        self.app.active_page = '视觉手套'
         self.app.worker = SimpleNamespace(running=True)
         self.app.mapper = SimpleNamespace(calibrated=True)
         self.clock.return_value = 100.1
         self.app.toggle_follow()
-        self.app.handle_vision({"type":"pose", "timestamp":100.09, "pose":[80]*6, "raw":[12]*6})
+        self.app.handle_vision({"type":"pose", "timestamp":100.09, "pose":[80]*6, "raw":[12]*6, "trusted_right":True})
         self.assertEqual(self.app.gate.target, [24.]*6)
         self.clock.return_value = 100.31
         for stamp in (99.96, 100.03, 100.1, 100.5, float("nan")):
-            self.app.handle_vision({"type":"pose", "timestamp":stamp, "pose":[80]*6, "raw":[12]*6})
+            self.app.handle_vision({"type":"pose", "timestamp":stamp, "pose":[80]*6, "raw":[12]*6, "trusted_right":True})
         self.assertEqual(self.app.gate.target, [24.]*6)
-        self.app.handle_vision({"type":"pose", "timestamp":100.3, "pose":[35]*6, "raw":[12]*6})
+        self.app.handle_vision({"type":"pose", "timestamp":100.3, "pose":[35]*6, "raw":[12]*6, "trusted_right":True})
         self.app.handle_vision({"type":"pose", "timestamp":100.2, "pose":[80]*6, "raw":[12]*6})
         self.assertEqual(self.app.gate.target, [35.]*6)
 

@@ -245,11 +245,21 @@ class _SchematicHandView(tk.Canvas):
         now=time.monotonic()
         if now-self._last>=interval:self._render()
         elif self._pending is None:
-            self._pending=self.after(max(1,int((interval-(now-self._last))*1000)),self._render)
+            self._pending=self.after(max(1,int((interval-(now-self._last))*1000)),self._run_pending)
+    def _run_pending(self):
+        self._pending=None
+        self._render()
+    def _cancel_pending(self):
+        # A resize or pointer event can draw before the scheduled callback.
+        # Cancel the Tcl timer before losing its handle on render or destroy.
+        if self._pending is not None:
+            self.after_cancel(self._pending)
+            self._pending=None
     def _render(self):
+        self._cancel_pending()
         w,h=self.winfo_width(),self.winfo_height()
         if w<20 or h<20:return
-        self._last=time.monotonic();self._pending=None;self._drawn_pose=list(self.pose);self.delete('scene')
+        self._last=time.monotonic();self._drawn_pose=list(self.pose);self.delete('scene')
         # Drawing hundreds of per-face Tk objects blocks the GUI thread for
         # tens of milliseconds. Rasterize the scene to one image instead.
         frame=Image.new('RGB',(w,h),BACKGROUND);painter=ImageDraw.Draw(frame)
@@ -286,13 +296,14 @@ class HandView(_SchematicHandView):
                     except tk.TclError:pass
 
     def _render(self):
+        self._cancel_pending()
         if self._renderer_failed:
             super()._render()
             self.create_text(18,60,anchor='nw',text='官方模型加载失败，已使用近似示意',fill='#9b5234',tags='scene')
             return
         w,h=self.winfo_width(),self.winfo_height()
         if w<20 or h<20:return
-        self._last=time.monotonic();self._pending=None
+        self._last=time.monotonic()
         self._drawn_pose=list(self.pose);self._seq+=1
         request=(self._seq,list(self.pose),self.yaw,self.pitch)
         try:self._requests.get_nowait()

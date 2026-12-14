@@ -48,10 +48,16 @@ def _angle_delta(value: float, origin: float) -> float:
     return (value - origin + 180.0) % 360.0 - 180.0
 
 
+def _smoothstep(value: float, start: float, end: float) -> float:
+    t = min(1., max(0., (value - start) / (end - start)))
+    return t * t * (3 - 2 * t)
+
+
 def extract_metrics(world_landmarks, previous_opposition=None, diagnostics=None) -> list[float]:
     """Extract six angles, using world coordinates, not image pixel distances.
 
-    Thumb opposition uses ONLY CMC->MCP orientation in the palm plane. Thumb
+    The raw opposition angle remains compatible with stored CMC->MCP anchors.
+    Diagnostics also describe thumb extension relative to the palm. Thumb
     flex uses MCP/IP joint angles, so rotating a straight thumb sideways does
     not bend the flex motor. Finger MCP flex is projected onto the palm-normal
     plane; ordinary finger spreading does not count as flexion.
@@ -82,6 +88,13 @@ def extract_metrics(world_landmarks, previous_opposition=None, diagnostics=None)
     projected_length = math.hypot(float(np.dot(base, forward)), float(np.dot(base, radial)))
     if diagnostics is not None:
         diagnostics['calibration_valid'] = projected_length >= .20
+        # A short thumb base can point along the fingers even when the tip
+        # reaches well outside the palm. Measure that reach in palm widths,
+        # independent of camera rotation, hand size and the other fingers.
+        reach = float(np.dot(points[4] - points[5], radial)) / width
+        path = np.linalg.norm(np.diff(points[1:5], axis=0), axis=1).sum()
+        extension = float(np.linalg.norm(points[4] - points[1]) / path)
+        diagnostics['thumb'] = (reach, extension) if projected_length >= .20 else None
     if projected_length < 0.20 and previous_opposition is None:
         raise ValueError("拇指基段被遮挡或接近掌面法线，请调整手掌朝向")
     opposition = math.degrees(math.atan2(float(np.dot(base, forward)), float(np.dot(base, radial))))
@@ -104,7 +117,11 @@ def extract_metrics(world_landmarks, previous_opposition=None, diagnostics=None)
 def _six(values: Sequence[float]) -> np.ndarray:
     result = np.asarray(values, dtype=float)
     if result.ndim == 2 and result.shape[1] == 6 and result.shape[0] > 0:
+        # Unwrap the opposition angle first: 179 and -179 are neighbours.
+        origin = result[0, 0]
+        offsets = _angle_delta(result[:, 0], origin)
         result = np.median(result, axis=0)
+        result[0] = _angle_delta(origin + np.median(offsets), 0.)
     if result.shape != (6,) or not np.isfinite(result).all():
         raise ValueError("需要六个有效的手部角度")
     return result
@@ -168,7 +185,7 @@ class Mapper:
                 self.samples[name] = sample.tolist()
             self.reset_filter()
 
-    def _target(self, raw: np.ndarray) -> np.ndarray:
+    def _target(self, raw: np.ndarray, thumb=None) -> np.ndarray:
         low = np.asarray(self.samples.get("open", self.DEFAULT_OPEN), dtype=float)
         span = self.DEFAULT_SPAN.copy()
         if "fist" in self.samples:
@@ -177,15 +194,33 @@ class Mapper:
             span[0] = _angle_delta(self.samples["thumb_in"][0], low[0])
         delta = raw - low
         delta[0] = _angle_delta(raw[0], low[0])
-        return np.clip(delta / span * 100.0, 0.0, 100.0)
+        target = np.clip(delta / span, 0., 1.)
+        # The small angular range of personal thumb anchors amplifies jitter.
+        # Remap only the open end, keeping full travel and reversed anchors.
+        margin = np.minimum(5. / np.abs(span[:2]), .2)
+        # Fade the correction out by the middle of the range. No rescaling
+        # of deliberate mid-range or closed gestures.
+        target[:2] *= np.clip((target[:2] - margin) / (2 * margin), 0., 1.)
+        if thumb is not None:
+            reach, extension = thumb
+            # A straight thumb folded across the palm must still drive
+            # opposition. A bent thumb outside the palm must still flex.
+            outside = _smoothstep(reach, .10, .40)
+            straight = _smoothstep(extension, .89, .96)
+            target[:2] *= 1. - outside * straight
+        return target * 100.
 
-    def map(self, raw: Sequence[float], timestamp: float | None = None) -> list[float]:
+    def map(self, raw: Sequence[float], timestamp: float | None = None, *,
+            thumb: tuple[float, float] | None = None, hold_opposition=False) -> list[float]:
         value = _six(raw)
         now = time.monotonic() if timestamp is None else float(timestamp)
         if not math.isfinite(now):
             raise ValueError("视觉时间戳无效")
         with self._lock:
-            target = self._target(value)
+            target = self._target(value, thumb)
+            if hold_opposition and self._previous is not None:
+                # Reapplying just the old CMC angle loses the open-hand correction.
+                target[0] = self._previous[0]
             if self._filtered is None:
                 self._filtered = target.copy()
             else:
@@ -488,11 +523,13 @@ class CameraWorker:
                         previous_raw = raw
                         stable += 1
                         if stable >= 3:
-                            last_pose = self.mapper.map(raw, stamp)
+                            last_pose = self.mapper.map(raw, stamp, thumb=quality['thumb'],
+                                                        hold_opposition=not quality['calibration_valid'])
                             tracking = True
                             self._status("右手追踪中 · 拇指横收与竖弯独立映射", True)
                             self._emit({"type": "pose", "pose": last_pose, "raw": raw,
                                         "confidence": confidence, "timestamp": stamp,
+                                        "trusted_right": tracker.last_right == stamp and confidence >= tracker.confidence,
                                         "calibration_valid": quality['calibration_valid']})
                         else:
                             self._status("检测到右手，正在稳定识别；保持末态")

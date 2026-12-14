@@ -10,7 +10,7 @@
 
 ## 机器人灵巧手工作台
 
-[下载 Windows 64 位免安装版](https://github.com/baiyang0924/revo2_tourch/releases/download/desktop-2026.12.14.1/Revo2-Desktop-2026.12.14.1-Win64.zip) · 全部解压后双击 **灵巧手工作台.exe**。手部识别模型和运行库已包含在内。请保留旁边的 `_runtime` 文件夹。
+[下载 Windows 64 位免安装版](https://github.com/baiyang0924/revo2_tourch/releases/download/desktop-2026.12.14.2/Revo2-Desktop-2026.12.14.2-Win64.zip) · 全部解压后双击 **灵巧手工作台.exe**。手部识别模型和运行库已包含在内。请保留旁边的 `_runtime` 文件夹。
 
 Revo2 机器人工作台通过 SSH／ROS 连接机器人，支持实时滑条控制、手势库模型预览、预览后应用、动作编辑和视觉示教。USB/485 直连使用项目中的独立 GUI。[工作台使用说明](src/revo2_robot_workbench/README.md)
 

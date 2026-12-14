@@ -25,8 +25,10 @@ def install(m):
         shell=tk.Frame(self.root,bg=BG);shell.pack(fill='both',expand=True)
         rail=tk.Frame(shell,bg=nav,width=176,highlightbackground=EDGE,highlightthickness=1);rail.pack(side='left',fill='y');rail.pack_propagate(False)
         identity=tk.Frame(rail,bg=nav);identity.pack(fill='x',padx=18,pady=(24,26))
-        logo=tk.Frame(identity,bg='#eef0fd');logo.pack(side='left',padx=(0,8))
-        L(logo,'✦',16,ACCENT,True).pack(padx=7,pady=1)
+        from PIL import Image, ImageTk
+        with Image.open(m.HERE/'hand_studio.png') as artwork:
+            self.brand_icon=ImageTk.PhotoImage(artwork.resize((36,36),Image.Resampling.LANCZOS),master=self.root)
+        tk.Label(identity,image=self.brand_icon,bg=nav,bd=0).pack(side='left',padx=(0,8))
         brand=tk.Frame(identity,bg=nav);brand.pack(side='left')
         L(brand,'灵巧手工作台',12,FG,True).pack(anchor='w')
         L(brand,'HAND STUDIO',8,muted_nav).pack(anchor='w',pady=(2,0))
@@ -70,6 +72,7 @@ def install(m):
         self.force_panel=ForcePanel(self,self.pages['握力与触觉'],rail,m)
 
     def show_page(self,name):
+        self.leave_vision(name)
         for n,p in self.pages.items():
             p.pack_forget()
             self.nav_buttons[n].configure(bg='#ffffff' if n==name else nav,fg=ACCENT if n==name else nav_text)
@@ -197,8 +200,8 @@ def install(m):
 
     def vision(self,page):
         L(page,'视觉示教',17,FG,True).pack(anchor='w')
-        L(page,'短暂丢手时保持姿态，3 秒内重新识别可平滑续接。',10,MUTED).pack(anchor='w',pady=(3,10))
-        note=L(page,'录制只保存六轴目标与时间。帧龄从电脑读到图像时算起，不含网络和机械响应。',9,MUTED,justify='left');note.pack(side='bottom',anchor='w',pady=(5,0))
+        L(page,'点“开始模仿”自动开启摄像头。请让一只右手完整入镜，离开本页会停止模仿。',10,MUTED).pack(anchor='w',pady=(3,10))
+        note=L(page,'录制会同时开始模仿，只保存六轴目标与时间。帧龄从电脑读到图像时算起，不含网络和机械响应。',9,MUTED,justify='left');note.pack(side='bottom',anchor='w',pady=(5,0))
         record=tk.Frame(page,bg=BG);record.pack(side='bottom',fill='x',pady=(8,0))
         self.record_name=tk.StringVar(value='我的右手示教');ttk.Entry(record,textvariable=self.record_name,width=22).pack(side='left',fill='x',expand=True,padx=(0,7))
         self.record_button=B(record,'● 开始录制',self.toggle_record,'stop',pady=7);self.record_button.pack(side='left')
@@ -208,7 +211,7 @@ def install(m):
         self.camera_picker=m.CameraPicker(row,self.settings,self.camera_choices_changed)
         self.cam_button=B(row,'开启摄像头',self.toggle_camera,pady=7,state='disabled');self.cam_button.pack(side='left',padx=(0,5))
         self.follow_button=B(row,'开始模仿',self.toggle_follow,'primary',pady=7);self.follow_button.pack(side='left')
-        self.calibration_hint=L(card,'开启摄像头后读取本机标定。重新标定会停止模仿。',9,MUTED,justify='left')
+        self.calibration_hint=L(card,'标定可选。开启后优先使用已保存的个人参数，未标定时使用默认参数。',9,MUTED,justify='left')
         self.calibration_hint.pack(side='bottom',anchor='w',padx=14,pady=(2,8))
         controls=tk.Frame(card,bg=PANEL);controls.pack(side='bottom',fill='x',padx=14,pady=3)
         self.calibration_buttons={}
@@ -221,7 +224,7 @@ def install(m):
         self.vision_rate.configure(bg='#eef0fd')
         self.vision_rate.pack(side='bottom',fill='x',padx=14,pady=(0,4))
         self.vision_status=L(card,'尚未开启摄像头',10,ACCENT);self.vision_status.pack(side='bottom',anchor='w',padx=14,pady=(0,3))
-        self.camera_label=L(card,'摄像头未开启\n\n开启后将右手完整放入画面，保持光线均匀。',13,MUTED,justify='center')
+        self.camera_label=L(card,'摄像头未开启\n\n离线可预览模仿，实机动作需先手动启用电机。',13,MUTED,justify='center')
         self.camera_label.pack(fill='both',expand=True,padx=14,pady=3)
 
     # Keep a small privacy-preserving diagnostic trail in the active data
