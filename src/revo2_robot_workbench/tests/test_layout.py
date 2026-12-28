@@ -179,7 +179,7 @@ class ManualControlGuiTest(unittest.TestCase):
         self.assertAlmostEqual(preview, 90, delta=1)
         self.wait_for(lambda: abs(self.ui.hand_view.pose[0] - preview) < .001)
         self.assertEqual(self.sent, sent_before)
-        self.buttons['应用手势'].invoke()
+        self.buttons['应用当前姿态'].invoke()
         self.wait_for(lambda: abs(self.sent[-1][0] - preview) < .001)
 
     def test_preview_chosen_before_arming_survives_until_explicit_mode_change(self):

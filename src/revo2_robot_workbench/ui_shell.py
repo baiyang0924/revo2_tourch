@@ -72,6 +72,7 @@ def install(m):
         self.force_panel=ForcePanel(self,self.pages['握力与触觉'],rail,m)
 
     def show_page(self,name):
+        if name != '舞台演示': self.cancel_gesture_preview()
         self.leave_vision(name)
         for n,p in self.pages.items():
             p.pack_forget()
@@ -98,7 +99,7 @@ def install(m):
             L(row,name,10,FG).pack(side='left');value=L(row,'0%',10,ACCENT,True);value.pack(side='right');self.slider_labels.append(value)
             var=tk.DoubleVar(value=0);self.slider_vars.append(var)
             ttk.Scale(self.controls,from_=0,to=100,variable=var,command=lambda v,j=i:self.on_slider(j,v)).pack(fill='x',padx=14,pady=(1,1))
-        self.apply_button=B(self.controls,'应用手势',self.apply_sliders,'primary',pady=7)
+        self.apply_button=B(self.controls,'应用当前姿态',self.apply_current,'primary',pady=7)
         self.apply_button.pack(fill='x',padx=14,pady=(4,3))
         self.refresh_manual_controls()
         B(self.controls,'保存为新手势',self.save_snapshot,pady=7).pack(fill='x',padx=14,pady=(0,5))
@@ -127,8 +128,7 @@ def install(m):
         self.root.bind('<Control-f>',lambda event:self.focus_search())
         self.category=tk.StringVar(value='全部');self.categories=ttk.Combobox(bank,textvariable=self.category,values=['全部'],state='readonly')
         self.categories.pack(fill='x',padx=12,pady=(0,7));self.categories.bind('<<ComboboxSelected>>',lambda e:self.refresh_library())
-        self.preview_button=B(bank,'预览选中手势',self.preview_selected,'primary',pady=7)
-        self.preview_button.pack(side='bottom',fill='x',padx=10,pady=(0,10))
+        self._build_gesture_buttons(bank)
         lf=tk.Frame(bank,bg=PANEL);lf.pack(fill='both',expand=True,padx=8,pady=(0,10))
         self.gesture_tree=ttk.Treeview(lf,show='tree',selectmode='browse');sc=ttk.Scrollbar(lf,orient='vertical',command=self.gesture_tree.yview)
         sc.pack(side='right',fill='y');self.gesture_tree.configure(yscrollcommand=sc.set);self.gesture_tree.pack(side='left',fill='both',expand=True)
@@ -143,8 +143,9 @@ def install(m):
         for title,yaw,pitch in [('斜视',36,18),('掌心',0,0),('侧视',88,8),('重置',36,18)]:
             B(views,title,lambda y=yaw,p=pitch:self.hand_view.set_view(y,p),padx=7,pady=4).pack(side='left',padx=(0,4))
         actions=tk.Frame(viewport,bg=CARD);actions.pack(side='bottom',fill='x',padx=12,pady=(0,12))
-        B(actions,'执行选中',self.play_selected,pady=8).pack(side='left',padx=(8,5),pady=8)
-        B(actions,'执行全部',self.play_all,pady=8).pack(side='left',padx=(0,5),pady=8)
+        self.frame_button=B(actions,'仅应用当前帧',self.apply_sliders,padx=9,pady=8)
+        self.frame_button.pack(side='left',padx=(8,5),pady=8)
+        B(actions,'整库连播',self.play_all,padx=9,pady=8).pack(side='left',padx=(0,5),pady=8)
         B(actions,'编辑',self.load_editor,pady=8).pack(side='left',pady=8)
         self.speed=tk.DoubleVar(value=1.0)
         ttk.Combobox(actions,textvariable=self.speed,values=[.5,.75,1.0,1.25,1.5],width=4,state='readonly').pack(side='right',padx=(3,8))
@@ -169,7 +170,7 @@ def install(m):
         ttk.Entry(row,textvariable=self.edit_name).pack(side='left',fill='x',expand=True)
         self.edit_duration=tk.DoubleVar(value=1.0);L(row,'过渡秒数',10,MUTED).pack(side='left',padx=8)
         ttk.Spinbox(row,from_=.1,to=30,increment=.1,textvariable=self.edit_duration,width=6).pack(side='left')
-        help_text=L(card,'选帧可预览姿态。选择“手势预览”可先调整滑条，再点“应用手势”。',9,MUTED,justify='left')
+        help_text=L(card,'选帧后可调整滑条并应用当前姿态。预演草稿后可执行完整手势。',9,MUTED,justify='left')
         help_text.pack(side='bottom',anchor='w',padx=14,pady=(2,9))
         tools=tk.Frame(card,bg=PANEL);tools.pack(side='bottom',fill='x',padx=14,pady=(5,2))
         for title,fn in [('＋ 添加姿态',self.add_frame),('替换选中帧',self.replace_frame),('移除帧',self.remove_frame),('↑',lambda:self.move_frame(-1)),('↓',lambda:self.move_frame(1))]:

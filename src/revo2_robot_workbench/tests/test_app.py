@@ -49,6 +49,7 @@ class AppStateTests(unittest.TestCase):
         self.app.following = False
         self.app.was_playing = False
         self.app._previewing_gesture = False
+        self.app._prepared_gesture = None
         self.app.closing = False
         self.app.worker = None
         self.app._camera_stopping = False

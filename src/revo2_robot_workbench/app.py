@@ -20,7 +20,7 @@ from transport import Transport
 from vision_stream import LatestVisionEvents, VisionRates
 
 HERE = Path(__file__).resolve().parent
-VERSION = '2026.12.14.2'
+VERSION = '2026.12.28.1'
 DATA = HERE / 'data'
 BG = '#edf2f6'
 PANEL = '#ffffff'
@@ -170,6 +170,9 @@ class App:
         self._manual_preview = False
         self.was_playing = False
         self._previewing_gesture = False
+        # Keep the complete preview, including unsaved drafts, past its last tick.
+        self._prepared_gesture = None
+        self._preview_selection = ()
         self._next_tick = time.monotonic()
         self._last_draw = 0.0
         self.pages = {}
@@ -274,7 +277,7 @@ class App:
             value=label(row,'0%',10,ACCENT);value.pack(side='right');self.slider_labels.append(value)
             var=tk.DoubleVar(value=0);self.slider_vars.append(var)
             ttk.Scale(self.controls,from_=0,to=100,variable=var,command=lambda v,j=i:self.on_slider(j,v)).pack(fill='x',padx=16,pady=(2,2))
-        self.apply_button=button(self.controls,'应用手势',self.apply_sliders,'primary')
+        self.apply_button=button(self.controls,'应用当前姿态',self.apply_current,'primary')
         self.apply_button.pack(fill='x',padx=16,pady=4)
         self.refresh_manual_controls()
         button(self.controls,'保存为新手势',self.save_snapshot).pack(fill='x',padx=16,pady=3)
@@ -292,8 +295,7 @@ class App:
         self.category=tk.StringVar(value='全部')
         self.categories=ttk.Combobox(bank,textvariable=self.category,values=['全部'],state='readonly')
         self.categories.pack(fill='x',padx=12,pady=(0,9));self.categories.bind('<<ComboboxSelected>>',lambda e:self.refresh_library())
-        self.preview_button=button(bank,'预览选中手势',self.preview_selected,'primary',pady=7)
-        self.preview_button.pack(side='bottom',fill='x',padx=10,pady=(0,10))
+        self._build_gesture_buttons(bank)
         list_frame=tk.Frame(bank,bg=PANEL);list_frame.pack(fill='both',expand=True,padx=7,pady=(0,10))
         self.gesture_tree=ttk.Treeview(list_frame,show='tree',selectmode='browse')
         scroll=ttk.Scrollbar(list_frame,orient='vertical',command=self.gesture_tree.yview)
@@ -308,8 +310,9 @@ class App:
         self.play_label=label(right,'待命 · 保持当前目标',10,ACCENT);self.play_label.pack(anchor='w',padx=18,pady=(0,6))
         self.progress=ttk.Progressbar(right,maximum=1);self.progress.pack(fill='x',padx=18,pady=(0,14))
         actions=tk.Frame(page,bg=BG);actions.pack(fill='x',pady=(14,0))
-        button(actions,'执行选中',self.play_selected).pack(side='left',padx=(0,8))
-        button(actions,'执行全部',self.play_all).pack(side='left',padx=(0,8))
+        self.frame_button=button(actions,'仅应用当前帧',self.apply_sliders)
+        self.frame_button.pack(side='left',padx=(0,8))
+        button(actions,'整库连播',self.play_all).pack(side='left',padx=(0,8))
         button(actions,'编辑选中',self.load_editor).pack(side='left')
         self.speed=tk.DoubleVar(value=1.0)
         ttk.Combobox(actions,textvariable=self.speed,values=[.5,.75,1.0,1.25,1.5],width=5,state='readonly').pack(side='right')
@@ -333,7 +336,7 @@ class App:
         row=tk.Frame(card,bg=PANEL);row.pack(fill='x',padx=16,pady=(0,8))
         for title,fn in [('＋ 添加滑块姿态',self.add_frame),('替换选中帧',self.replace_frame),('移除帧',self.remove_frame),('↑',lambda:self.move_frame(-1)),('↓',lambda:self.move_frame(1))]:
             button(row,title,fn,padx=8).pack(side='left',padx=(0,6))
-        label(card,'选帧可预览姿态。选择“手势预览”可先调整滑条，再点“应用手势”。',9,MUTED,wraplength=650,justify='left').pack(anchor='w',padx=16,pady=(0,14))
+        label(card,'选帧后可调整滑条并应用当前姿态。预演草稿后可执行完整手势。',9,MUTED,wraplength=650,justify='left').pack(anchor='w',padx=16,pady=(0,14))
         row=tk.Frame(page,bg=BG);row.pack(fill='x',pady=(14,0))
         for title,fn,kind in [('另存新动作',lambda:self.save_editor(False),'primary'),('保存修改',lambda:self.save_editor(True),'normal'),('预演草稿',self.preview_editor,'normal'),('新建',self.new_editor,'normal'),('删除自定义动作',self.delete_gesture,'normal')]:
             button(row,title,fn,kind,padx=10).pack(side='left',padx=(0,6))
@@ -376,7 +379,7 @@ class App:
         from phone_setup import show_phone_setup
         button(row,'分享给手机',lambda:show_phone_setup(self)).pack(side='left',padx=6)
         instructions=('1. 笔记本连接机器人所在网络，填入 IP，点击“连接并读取”。\n'
-                      '2. 启用电机后，默认拖动滑条即控制对应手指。选择“手势预览”可先调整模型，再点“应用手势”。\n'
+                      '2. 启用电机后，点“执行选中手势”可直接播放整段。手动调节可切到“手势预览”，再点“应用当前姿态”。\n'
                       '3. 视觉示教：点击“开始模仿”，让一只右手完整入镜。可选三步标定。\n'
                       '4. 录制结束自动加入手势库；可进入编辑页调整关键帧。\n\n'
                       '连接路径：Windows → SSH → 机器人自身的 CANFD 驱动 → 右手。\n'
@@ -403,6 +406,7 @@ class App:
         tmp.write_text(json.dumps(values,ensure_ascii=False,indent=2),encoding='utf-8');tmp.replace(p)
 
     def show_page(self,name):
+        if name != '舞台演示': self.cancel_gesture_preview()
         self.leave_vision(name)
         self.active_page=name
         for n,p in self.pages.items():
@@ -451,9 +455,18 @@ class App:
         sel=self.gesture_tree.selection()
         return self.library.get(sel[0]) if sel else None
 
+    def _build_gesture_buttons(self, bank):
+        self.execute_button=button(bank,'执行选中手势',self.play_selected,'primary',pady=7,state='disabled')
+        self.execute_button.pack(side='bottom',fill='x',padx=10,pady=(0,10))
+        self.preview_button=button(bank,'预览选中手势',self.preview_selected,pady=7)
+        self.preview_button.pack(side='bottom',fill='x',padx=10,pady=(0,6))
+
     def select_gesture(self,event=None):
+        if self._prepared_gesture and self.gesture_tree.selection() != self._preview_selection:
+            self.cancel_gesture_preview()
         g=self.selected()
         self.preview_button.configure(state='normal' if g else 'disabled')
+        self.refresh_manual_controls()
         if g:
             self.selected_title.configure(text=g.name)
             self.selected_desc.configure(text=f'{g.description}\n{len(g.frames)} 帧 · 编排 {sum(f.duration for f in g.frames):.1f} 秒 · 播放自动限速')
@@ -480,21 +493,47 @@ class App:
         self.manual_hint = label(self.controls, size=9, color=MUTED)
         self.manual_hint.pack(anchor='w', padx=14, pady=(0, 2))
 
+    @staticmethod
+    def _set_action_enabled(widget, enabled):
+        widget.configure(state='normal' if enabled else 'disabled',
+                         bg=ACCENT if enabled else EDGE, disabledforeground=MUTED,
+                         cursor='hand2' if enabled else 'arrow')
+
     def refresh_manual_controls(self):
         live = self.live.get()
+        ready = self.gate.armed and self.gate.recovery_id is None
+        gesture = self._prepared_gesture
+        playing = self.player.running and not self._previewing_gesture
+        if hasattr(self, 'execute_button'):
+            selected = bool(self.gesture_tree.selection())
+            self._set_action_enabled(self.execute_button, ready and selected)
+            self.frame_button.configure(state='normal' if ready and gesture and not playing else 'disabled')
+        text = f'执行完整手势 · {len(gesture.frames)} 帧' if gesture else '应用当前姿态'
+        self.apply_button.configure(text=text)
+        self._set_action_enabled(self.apply_button, ready and not live and not playing)
         if self.gate.recovery_id is not None:
-            self.manual_hint.configure(text='正在对齐位置，稍后可继续控制' if live else '可继续预览，位置对齐后可应用')
-            self.apply_button.configure(state='disabled')
-            return
-        if live:
+            hint = '正在对齐位置，稍后可继续控制' if live else '可继续预览，位置对齐后可应用'
+        elif live:
             hint = '拖动滑条即发送实机目标' if self.gate.armed else '启用电机后，拖动即可控制'
+        elif playing:
+            hint = '手势执行中，按 Esc 停止'
+        elif gesture:
+            hint = ('从头执行' if ready else '启用后可执行') + f'「{gesture.name[:10]}」'
         else:
-            hint = '拖动只预览，点“应用手势”发送' if self.gate.armed else '拖动可预览，启用电机后可应用'
+            hint = '拖动只预览，应用后发送当前姿态' if ready else '拖动可预览，启用电机后可应用'
         self.manual_hint.configure(text=hint)
-        self.apply_button.configure(state='normal' if self.gate.armed and not live else 'disabled')
+
+    def cancel_gesture_preview(self):
+        if self._prepared_gesture is None:
+            return
+        if self._previewing_gesture:
+            self.clear_source()
+        else:
+            self._prepared_gesture = None
+            self.refresh_manual_controls()
 
     def _hold_for_manual_input(self):
-        if self.player.running or self.following or self.follow_pending or self.recording or self.gate.owner != '保持':
+        if self._prepared_gesture or self.player.running or self.following or self.follow_pending or self.recording or self.gate.owner != '保持':
             self.clear_source(cancel_target=True)
 
     def on_slider(self,index,value):
@@ -541,7 +580,7 @@ class App:
             return False
         return True
 
-    def clear_source(self,finish_record=True,*,cancel_target=False):
+    def clear_source(self,finish_record=True,*,cancel_target=False,keep_preview=False):
         playing_hardware=self.player.running and not self._previewing_gesture
         active=playing_hardware or self.following or self.recording or (cancel_target and self.gate.owner!='保持')
         vision_active=self.following or self.follow_pending
@@ -551,8 +590,11 @@ class App:
             self.play_label.configure(text='模型预览已停止')
         self.player.stop();self.following=False;self.was_playing=False;self.gate.stop()
         self._previewing_gesture=False
+        if not keep_preview:
+            self._prepared_gesture = None
         self._vision_waiting=False;self._vision_resume=None
         if active and self.gate.connected:self.transport.stop()
+        self.refresh_manual_controls()
         self.follow_button.configure(text='开始模仿')
         if vision_active:
             self.vision_status.configure(text='已停止模仿' + (' · 仅预览' if self.worker else ''))
@@ -560,20 +602,33 @@ class App:
                 self.record_button.configure(text='●  开始录制')
         if finish_record and self.recording: self.finish_record()
 
+    def apply_current(self):
+        if not self.gate.armed or self.live.get() or not self.can_command():
+            return
+        if self._prepared_gesture:
+            self.play(self._prepared_gesture)
+        else:
+            self.apply_sliders()
+
     def apply_sliders(self):
+        if not self.can_command(): return
         pose=self.slider_pose()
-        if self.player.running or self.following or self.follow_pending or self.recording:self.clear_source()
-        if self.can_command(): self.gate.set_target(pose,'手动调节')
+        if self._prepared_gesture or self.player.running or self.following or self.follow_pending or self.recording:self.clear_source()
+        self.gate.set_target(pose,'手动调节')
 
     def play(self,gestures):
         if not self.can_command(): return
-        self.clear_source();self.gate.stop()
+        self.clear_source(cancel_target=True, keep_preview=gestures is self._prepared_gesture)
         self._manual_preview=False
         self.player.start(gestures,self.gate.current,time.monotonic(),speed=float(self.speed.get()))
-        self.was_playing=True;self.log('开始演示；动作结束后保持最后姿态。')
+        self.was_playing=True
+        self.progress['value']=0
+        self.refresh_manual_controls()
+        self.log(f'从头执行「{self.player.label}」，结束后保持最后姿态。')
 
     def play_selected(self):
-        if self.selected(): self.play(self.selected())
+        gesture = self.selected()
+        if gesture and self.gate.armed: self.play(gesture)
 
     def preview_selected(self):
         gesture = self.selected()
@@ -662,9 +717,12 @@ class App:
             self.clear_source(cancel_target=True)
         self.player.start(gesture,start_pose,time.monotonic(),speed=float(self.speed.get()))
         self._previewing_gesture=True
+        self._prepared_gesture=gesture
+        self._preview_selection=self.gesture_tree.selection()
         self._manual_preview=True
         self.was_playing=True
         self.show_page('舞台演示')
+        self.refresh_manual_controls()
         self.progress['value']=0
         self.play_label.configure(text=f'模型预览 · {gesture.name}')
         self.log(f'正在模型上预览「{gesture.name}」。')
@@ -732,7 +790,7 @@ class App:
 
     def disconnect(self,silent=False):
         self.vision_rates = VisionRates()
-        self.clear_source();self.gate.disconnect();self.gate.simulation=True
+        self.clear_source(keep_preview=silent and self.gate.simulation);self.gate.disconnect();self.gate.simulation=True
         self.armed.set(False);self.arm_pending=False;self.transport.close()
         self.mode_text.configure(text='●  离线预览',fg=ACCENT);self.connect_btn.configure(state='normal')
         self.refresh_arm_button()
@@ -748,7 +806,7 @@ class App:
         if enabled:
             if self.gate.recovery_id is not None or getattr(getattr(self, 'force_panel', None), 'calibrating', False):
                 return
-            self.clear_source()
+            self.clear_source(keep_preview=True)
             self.arm_pending = True
             self.refresh_arm_button()
             self.transport.read_positions()
@@ -1163,6 +1221,7 @@ class App:
             elif self.was_playing:
                 self.was_playing=False;self.progress['value']=1
                 self._previewing_gesture=False
+                self.refresh_manual_controls()
                 self.play_label.configure(text='预览结束 · '+self.player.label if preview_only else '演示结束 · 保持最后姿态')
             changed=self.gate.tick(now)
             # Dispatch the latest command before doing any PIL/Tk video work.
