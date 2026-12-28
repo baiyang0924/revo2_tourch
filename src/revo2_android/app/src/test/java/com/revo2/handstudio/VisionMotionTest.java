@@ -49,6 +49,25 @@ public class VisionMotionTest {
         assertTrue(motion.pending()); // the other finger is still moving
     }
 
+    @Test public void thirtyFpsCanFinishASmallCorrectionBeforeTheNextFrame() {
+        VisionMotion motion = new VisionMotion();
+        motion.start(new double[6]);
+        assertTrue(motion.offer(new float[]{0,0,3,0,0,0}, 33, 0, 0));
+        assertEquals(3, motion.step(20)[2], .001);
+        assertFalse(motion.pending());
+        assertTrue(motion.offer(new float[6], 40, 40, 40));
+        assertEquals(1.5, motion.step(60)[2], .001);
+        assertEquals(0, motion.step(80)[2], .001);
+    }
+
+    @Test public void aRestingNeighbourRetainsBothSmoothingTicksAtThirtyFps() {
+        VisionMotion motion = new VisionMotion();
+        motion.start(new double[6]);
+        assertTrue(motion.offer(new float[]{0,0,3,.5f,0,0}, 33, 0, 0));
+        assertArrayEquals(new float[]{0,0,3,.25f,0,0}, motion.step(20), .001f);
+        assertArrayEquals(new float[]{0,0,3,.5f,0,0}, motion.step(40), .001f);
+    }
+
     @Test public void aMidMoveReversalCannotContinueTowardsTheOldCameraGoal() {
         VisionMotion motion = new VisionMotion();
         VisionMapper mapper = new VisionMapper();

@@ -39,7 +39,6 @@ final class VisionMotion {
         for (float value : pose) if (!BridgeController.valid(value)) return false;
         // Small movements settle within 40 ms, independent of slow camera cadence.
         // A sustained, corroborated target can use up to 200 ms of bounded steps.
-        int smoothTicks = frameInterval >= 30 ? 2 : 1;
         for (int i = 0; i < 6; i++) {
             double delta = pose[i] - position[i];
             double confirmed = continuous ? Math.signum(delta) * (previous[i] - position[i]) : 0;
@@ -53,6 +52,10 @@ final class VisionMotion {
             previous[i] = pose[i];
             steps[i] = 0;
             if (Math.abs(delta) >= .1 || (delta != 0 && (pose[i] == 0 || pose[i] == 100))) {
+                // At ~30 fps a new observation can replace the second tick. Keep
+                // that smoothing for sub-percent jitter, not a moving neighbour.
+                boolean micro = frameInterval >= 30 && Math.abs(delta) <= .6;
+                int smoothTicks = frameInterval >= 2 * TICK_MS || micro ? 2 : 1;
                 int needed = (int)Math.ceil(Math.abs(goal[i] - position[i]) / MAX_STEP);
                 steps[i] = Math.min(MAX_TICKS, Math.max(smoothTicks, needed));
                 remaining = Math.max(remaining, steps[i]);

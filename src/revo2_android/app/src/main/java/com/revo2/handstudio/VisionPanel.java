@@ -9,8 +9,6 @@ import android.content.pm.PackageManager;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import androidx.camera.view.PreviewView;
-import androidx.camera.view.transform.CoordinateTransform;
-import androidx.camera.view.transform.OutputTransform;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.params.StreamConfigurationMap;
@@ -108,6 +106,10 @@ public final class VisionPanel extends LinearLayout {
             this.points = points;
             measuredAt = time;
             invalidate();
+        }
+        @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            // A previously projected hand belongs to the old viewport.
+            points = null;
         }
         @Override protected void onDraw(Canvas canvas) {
             if (points == null) return;
@@ -337,16 +339,20 @@ public final class VisionPanel extends LinearLayout {
                     if (validFrames == 0 && mode == Mode.PREVIEW) status.setText("摄像头已开启，等待右手入镜。");
                 }
             }
-            @Override public void reading(VisionMapper.Reading reading, float[] points, OutputTransform source,
+            @Override public void orientationChanged() {
+                if (epoch != generation) return;
+                clearOverlay.run();
+                discardMotion();
+                recent.clear();
+            }
+            @Override public void reading(VisionMapper.Reading reading, float[] points, PreviewGeometry geometry,
                                           VisionStats.Frame frame) {
                 if (epoch != generation) return;
                 long now = SystemClock.elapsedRealtime(), time = frame.capturedAt;
                 stats.received(frame, reading != null && time > lastSample && time <= now
                         && now - time < TRACK_TIMEOUT_MS, now);
                 onReading(reading, time, points != null);
-                OutputTransform target = picture.getOutputTransform();
-                if (points != null && target != null) {
-                    new CoordinateTransform(source, target).mapPoints(points);
+                if (points != null && geometry.mapToPreview(points, overlay.getWidth(), overlay.getHeight())) {
                     updateOverlay(points, time);
                 }
             }
@@ -494,7 +500,7 @@ public final class VisionPanel extends LinearLayout {
         if (following) lastCommandAt = time;
         String message = following ? "正在跟随右手" : "已识别右手 · 预览中";
         if (mode != Mode.WAITING && !message.contentEquals(status.getText())) status.setText(message);
-        float[] pose = mapper.map(reading.angles, time);
+        float[] pose = mapper.map(reading, time);
         if (following) {
             // New detections replace the goal without restarting the output clock.
             boolean scheduled = motion.pending();

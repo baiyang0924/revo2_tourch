@@ -5,7 +5,7 @@ import static org.junit.Assert.*;
 import java.util.Arrays;
 
 public class VisionMapperTest {
-    private static double[][] hand(double thumb, double flex, double finger) {
+    static double[][] hand(double thumb, double flex, double finger) {
         double[][] p = new double[21][3];
         for (int digit = 0; digit < 4; digit++) {
             int start = 5 + 4*digit;
@@ -26,6 +26,75 @@ public class VisionMapperTest {
                 a[1]+length*Math.cos(angle)*Math.sin(Math.toRadians(thumb)), a[2]+length*Math.sin(angle)};
         }
         return p;
+    }
+
+    private static VisionMapper personal() {
+        VisionMapper mapper = new VisionMapper();
+        mapper.calibrate(0, new double[]{40,12,8,8,8,8});
+        mapper.calibrate(1, new double[]{65,38,79,80,81,78});
+        mapper.calibrate(2, new double[]{75,13,8,8,8,8});
+        return mapper;
+    }
+
+    @Test public void anExtendedThumbStaysOpenEvenWhenItsShortBasePointsInward() {
+        double[][] points = hand(66,0,65);
+        points[3] = new double[]{points[2][0]+.021, points[2][1]+.015, .001};
+        points[4] = new double[]{points[3][0]+.018, points[3][1]+.012, .002};
+        for (int k = 0; k < 2; k++) {
+            VisionMapper.Reading sample = VisionMapper.measure(points, Double.NaN);
+            assertEquals(66, sample.angles[0], .001); // Original anchor angle is preserved.
+            assertTrue(sample.angles[1] > 15);
+            for (VisionMapper m : new VisionMapper[]{new VisionMapper(), personal()}) {
+                float[] pose = m.map(sample, 0);
+                assertEquals(0, pose[0], 0);
+                assertEquals(0, pose[1], 0);
+                assertTrue(pose[2] > 50);
+            }
+            for (double[] p : points) {
+                double x = p[0], y = p[1], z = p[2];
+                p[0] = z*1.17+.2; p[1] = -x*1.17+.3; p[2] = y*1.17-.1;
+            }
+        }
+    }
+
+    @Test public void openThumbCorrectionPreservesDeliberateLateralAndFlexMotion() {
+        assertArrayEquals(new float[]{100,0,0,0,0,0},
+                personal().map(VisionMapper.measure(hand(110,0,0), Double.NaN), 0), .001f);
+        assertArrayEquals(new float[]{0,100,0,0,0,0},
+                personal().map(VisionMapper.measure(hand(35,50,0), Double.NaN), 0), .001f);
+        assertArrayEquals(new float[6], personal().map(new double[]{44,16,8,8,8,8},0), .001f);
+        assertTrue(new VisionMapper().map(VisionMapper.measure(hand(85,0,0), Double.NaN), 0)[0] > 60);
+    }
+
+    @Test public void occlusionKeepsCorrectedOppositionWhileOtherFingersMove() {
+        VisionMapper mapper = personal();
+        VisionMapper.Reading open = VisionMapper.measure(hand(65,0,0), Double.NaN);
+        assertEquals(0, mapper.map(open,0)[0], 0);
+        double[][] points = hand(65,0,60);
+        points[2] = new double[]{.025,.025,.028};
+        points[3] = new double[]{.025,.025,.053};
+        points[4] = new double[]{.025,.025,.073};
+        float[] pose = mapper.map(VisionMapper.measure(points, open.angles[0]), 40);
+        assertEquals(0, pose[0], 0);
+        assertEquals(0, mapper.followTarget()[0], 0);
+        assertTrue(pose[2] > 0);
+    }
+
+    @Test public void sustainedMotionReducesLagOnlyOnTheMovingFinger() {
+        VisionMapper m = new VisionMapper();
+        double[] raw = {35,5,5,47.5,5,5};
+        m.map(raw, 0);
+        for (int i = 1; i <= 24; i++) {
+            raw[2] = 5 + i * 1.7; // 2 percentage points every 33 ms.
+            raw[3] = 47.5 + (i % 2 == 0 ? -1.7 : 1.7);
+            float[] pose = m.map(raw, 33 * i);
+            assertEquals(50, pose[3], .6);
+            assertTrue(pose[2] <= 2 * i);
+            if (i >= 12) assertEquals(2 * i, pose[2], 1.5);
+        }
+        m.startAt(new float[6], 1000);
+        raw[2] = 6.7;
+        assertEquals(0, m.map(raw,1033)[2], .6);
     }
 
     @Test public void lateralThumbAndFlexionRemainIndependentAcrossLensOrientations() {

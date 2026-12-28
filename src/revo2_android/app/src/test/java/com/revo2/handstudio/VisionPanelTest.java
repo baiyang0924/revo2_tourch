@@ -99,6 +99,30 @@ public class VisionPanelTest {
         panel.stop();
     }
 
+    @Test public void openThumbCorrectionReachesBothRecordingAndFollowOutput() {
+        Activity a = Robolectric.buildActivity(Activity.class).setup().get();
+        VisionPanel.Listener listener = mock(VisionPanel.Listener.class);
+        when(listener.canFollow()).thenReturn(true);
+        when(listener.followBaseline()).thenReturn(new double[6]);
+        VisionPanel panel = openPanel(a, listener);
+        button(panel, "开始跟随").performClick();
+        VisionMapper.Reading reading = VisionMapper.measure(VisionMapperTest.hand(65,0,50), Double.NaN);
+        assertTrue(reading.angles[0] > 60); // The base angle alone would cause false opposition.
+        for (int i = 0; i < 8; i++) {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(33));
+            panel.onReading(reading, SystemClock.elapsedRealtime(), true);
+        }
+        ArgumentCaptor<float[]> poses = ArgumentCaptor.forClass(float[].class);
+        ArgumentCaptor<float[]> steps = ArgumentCaptor.forClass(float[].class);
+        verify(listener, atLeastOnce()).onPose(poses.capture(), eq(true));
+        verify(listener, atLeastOnce()).onFollowStep(steps.capture());
+        assertTrue(poses.getValue()[2] > 10);
+        assertTrue(steps.getValue()[2] > 10);
+        for (float[] pose : poses.getAllValues()) assertEquals(0, pose[0], 0);
+        for (float[] step : steps.getAllValues()) assertEquals(0, step[0], 0);
+        panel.stop();
+    }
+
     @Test public void briefLossHoldsOnceAndTwoFreshFramesResumeWithoutAnotherTap() {
         Activity a = Robolectric.buildActivity(Activity.class).setup().get();
         VisionPanel.Listener listener = mock(VisionPanel.Listener.class);

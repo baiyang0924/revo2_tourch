@@ -13,14 +13,23 @@ final class VisionMapper {
     private float[] filtered;
     private final float[] observed = new float[6];
     private final double[] previousTarget = new double[6];
+    private final double[] velocity = new double[6];
     private long previousMs;
 
     static final class Reading {
         final double[] angles;
         final boolean canCalibrate;
+        // Keep the original six angles for existing calibration profiles.
+        private final double thumbGain;
+
         Reading(double[] angles, boolean canCalibrate) {
+            this(angles, canCalibrate, 1.);
+        }
+
+        private Reading(double[] angles, boolean canCalibrate, double thumbGain) {
             this.angles = angles;
             this.canCalibrate = canCalibrate;
+            this.thumbGain = thumbGain;
         }
     }
 
@@ -32,14 +41,27 @@ final class VisionMapper {
         return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     }
 
+    private static double length(double[] v) {
+        return Math.sqrt(dot(v, v));
+    }
+
     private static double[] unit(double[] v) {
-        double length = Math.sqrt(dot(v, v));
+        double length = length(v);
         if (!(length > 1e-7)) throw new IllegalArgumentException("关键点重叠");
         return new double[]{v[0] / length, v[1] / length, v[2] / length};
     }
 
     private static double angle(double[] a, double[] b) {
         return Math.toDegrees(Math.acos(Math.max(-1, Math.min(1, dot(unit(a), unit(b))))));
+    }
+
+    private static double clamp01(double value) {
+        return Math.max(0, Math.min(1, value));
+    }
+
+    private static double smoothStep(double value, double start, double end) {
+        double t = clamp01((value - start) / (end - start));
+        return t * t * (3 - 2 * t);
     }
 
     static Reading measure(double[][] p, double previousOpposition) {
@@ -49,12 +71,12 @@ final class VisionMapper {
             for (double v : point) if (!Double.isFinite(v)) throw new IllegalArgumentException("关键点无效");
         }
         double[] radial = difference(p[5], p[17]);
-        double width = Math.sqrt(dot(radial, radial));
+        double width = length(radial);
         if (width < .015 || width > .20) throw new IllegalArgumentException("手掌未完整入镜");
         for (int i = 1; i < 21; i++) {
             boolean base = i % 4 == 1;
             double[] bone = difference(p[i], p[base ? 0 : i - 1]);
-            double length = Math.sqrt(dot(bone, bone));
+            double length = length(bone);
             if (length <= width * .025 || length >= width * (base ? 4.5 : 2.5))
                 throw new IllegalArgumentException("关键点不稳定");
         }
@@ -66,7 +88,8 @@ final class VisionMapper {
         radial = unit(radial);
         double[] normal = unit(new double[]{radial[1]*forward[2]-radial[2]*forward[1],
                 radial[2]*forward[0]-radial[0]*forward[2], radial[0]*forward[1]-radial[1]*forward[0]});
-        double[] base = unit(difference(p[2], p[1]));
+        double[] first = difference(p[2], p[1]);
+        double[] base = unit(first);
         double f = dot(base, forward), r = dot(base, radial);
         boolean clearThumb = Math.hypot(f, r) >= .20;
         if (!clearThumb && !Double.isFinite(previousOpposition))
@@ -74,7 +97,16 @@ final class VisionMapper {
         double[] out = new double[6];
         out[0] = clearThumb ? Math.toDegrees(Math.atan2(f, r)) : previousOpposition;
         double[] middle = difference(p[3],p[2]);
-        out[1] = .55 * angle(base, middle) + .45 * angle(middle, difference(p[4],p[3]));
+        double[] tip = difference(p[4], p[3]);
+        out[1] = .55 * angle(base, middle) + .45 * angle(middle, tip);
+        // Match the desktop mapper: only a straight thumb reaching outside the
+        // palm suppresses both motors. A bent or tucked thumb remains active.
+        double thumbGain = 1;
+        if (clearThumb) {
+            double reach = dot(difference(p[4], p[5]), radial) / width;
+            double extension = length(difference(p[4], p[1])) / (length(first) + length(middle) + length(tip));
+            thumbGain -= smoothStep(reach, .10, .40) * smoothStep(extension, .89, .96);
+        }
         for (int k = 0; k < 4; k++) {
             int i = BASES[k];
             double[] a = unit(difference(p[i+1], p[i]));
@@ -82,7 +114,7 @@ final class VisionMapper {
             double mcp = Math.toDegrees(Math.atan2(Math.abs(dot(a, normal)), dot(a, forward)));
             out[k+2] = .35 * mcp + .45 * angle(a,b) + .20 * angle(b,difference(p[i+3],p[i+2]));
         }
-        return new Reading(out, clearThumb);
+        return new Reading(out, clearThumb, thumbGain);
     }
 
     private static double angleDelta(double a, double b) {
@@ -122,10 +154,14 @@ final class VisionMapper {
         reset();
     }
 
-    void reset() { filtered = null; }
+    void reset() {
+        filtered = null;
+        Arrays.fill(velocity, 0);
+    }
 
     void startAt(float[] baseline, long ms) {
         filtered = baseline.clone();
+        Arrays.fill(velocity, 0);
         for (int i = 0; i < 6; i++) previousTarget[i] = observed[i] = baseline[i];
         previousMs = ms;
     }
@@ -135,26 +171,52 @@ final class VisionMapper {
     float[] followTarget() { return observed.clone(); }
 
     float[] map(double[] raw, long ms) {
+        return map(new Reading(raw, true), ms);
+    }
+
+    float[] map(Reading reading, long ms) {
+        double[] raw = reading.angles;
         boolean personal = calibrated();
         double[] low = personal ? anchors[0] : DEFAULT_OPEN;
         float[] pose = new float[6];
         long interval = ms - previousMs;
         double dt = Math.max(0, Math.min(100, interval));
+        double speedAlpha = -Math.expm1(-dt / 60);
         for (int i = 0; i < 6; i++) {
             double span = DEFAULT_SPAN[i];
             if (i == 0 && personal) span = angleDelta(anchors[2][0], low[0]);
             if (i > 0 && personal) span = anchors[1][i] - low[i];
             double delta = i == 0 ? angleDelta(raw[i], low[i]) : raw[i] - low[i];
-            double target = Math.max(0, Math.min(100, 100 * delta / span));
+            double target = clamp01(delta / span);
+            if (i < 2) {
+                // Fade out open-end noise without rescaling full or reversed travel.
+                double margin = Math.min(5 / Math.abs(span), .20);
+                target *= clamp01((target - margin) / (2 * margin)) * reading.thumbGain;
+            }
+            target *= 100;
+            // Reusing just the old base angle would undo the open-thumb correction.
+            if (i == 0 && !reading.canCalibrate && filtered != null) target = previousTarget[0];
             if (filtered == null) pose[i] = observed[i] = (float) target;
             else {
                 double error = target - observed[i];
                 // Small alternating deviations are characteristic of landmark jitter.
                 // Don't let an old filtered target drive the hand the wrong way when
                 // the user reverses mid-motion. VisionMotion bounds the actual travel.
-                double jump = Math.abs(target - previousTarget[i]);
+                double movement = target - previousTarget[i];
+                double jump = Math.abs(movement);
                 boolean jitter = jump <= 6 && error * (previousTarget[i] - observed[i]) < 0;
                 double tauMs = jitter ? 240 : 20 + 110 / (1 + error * error / 12);
+                // Track sustained movement per finger as on desktop. Never extrapolate
+                // or carry a speed estimate through a gap in the camera stream.
+                if (interval <= 0 || interval > 180) velocity[i] = 0;
+                else {
+                    boolean continuing = movement * velocity[i] > 0;
+                    velocity[i] += speedAlpha * (movement * 1000 / dt - velocity[i]);
+                    if (continuing && !jitter) {
+                        double motion = clamp01((Math.abs(velocity[i]) - 8) / 58);
+                        tauMs = Math.min(tauMs, 105 - 78 * motion);
+                    }
+                }
                 double step = Math.abs(error) > 15 ? error : error * -Math.expm1(-dt / tauMs);
                 observed[i] = (float)(observed[i] + step);
                 double limit = MAX_PER_MS * dt;

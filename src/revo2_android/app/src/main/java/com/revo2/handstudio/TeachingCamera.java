@@ -7,6 +7,7 @@ import android.hardware.display.DisplayManager;
 import android.view.Display;
 import android.graphics.Bitmap;
 import android.graphics.Matrix;
+import android.graphics.RectF;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -24,8 +25,6 @@ import androidx.camera.core.UseCaseGroup;
 import androidx.camera.core.ViewPort;
 import androidx.camera.lifecycle.ProcessCameraProvider;
 import androidx.camera.view.PreviewView;
-import androidx.camera.view.transform.ImageProxyTransformFactory;
-import androidx.camera.view.transform.OutputTransform;
 import androidx.lifecycle.Lifecycle;
 import androidx.lifecycle.LifecycleOwner;
 import androidx.lifecycle.LifecycleRegistry;
@@ -50,7 +49,8 @@ import java.util.concurrent.atomic.AtomicReference;
 final class TeachingCamera implements LifecycleOwner {
     interface Output {
         void previewReady();
-        void reading(VisionMapper.Reading sample, float[] points, OutputTransform coordinates, VisionStats.Frame frame);
+        void reading(VisionMapper.Reading sample, float[] points, PreviewGeometry geometry, VisionStats.Frame frame);
+        void orientationChanged();
         void error(String message);
     }
 
@@ -61,14 +61,18 @@ final class TeachingCamera implements LifecycleOwner {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AtomicReference<Runnable> newestResult = new AtomicReference<>();
-    private final ImageProxyTransformFactory coordinates = new ImageProxyTransformFactory();
+    private volatile boolean mirrorPreview;
+    private long rotatedAt = -1;
     private final DisplayManager displays;
     private final DisplayManager.DisplayListener rotationListener = new DisplayManager.DisplayListener() {
         @Override public void onDisplayAdded(int id) {}
         @Override public void onDisplayRemoved(int id) {}
         @Override public void onDisplayChanged(int id) {
             Display display = view.getDisplay();
-            if (display != null && display.getDisplayId() == id && preview != null && analysis != null) {
+            if (!closed && display != null && display.getDisplayId() == id && preview != null && analysis != null
+                    && analysis.getTargetRotation() != display.getRotation()) {
+                rotatedAt = SystemClock.elapsedRealtime();
+                output.orientationChanged();
                 preview.setTargetRotation(display.getRotation());
                 analysis.setTargetRotation(display.getRotation());
             }
@@ -92,9 +96,6 @@ final class TeachingCamera implements LifecycleOwner {
         this.view = view;
         this.output = output;
         displays = (DisplayManager) activity.getSystemService(Context.DISPLAY_SERVICE);
-        coordinates.setUsingRotationDegrees(true);
-        // Landmarks refer to the full, rotated input bitmap, before viewport cropping.
-        coordinates.setUsingCropRect(false);
     }
 
     @Override public Lifecycle getLifecycle() { return lifecycle; }
@@ -149,6 +150,7 @@ final class TeachingCamera implements LifecycleOwner {
                 return matches;
             }).build();
             CameraInfo info = selected.filter(provider.getAvailableCameraInfos()).get(0);
+            mirrorPreview = info.getLensFacing() == CameraSelector.LENS_FACING_FRONT;
             Integer source = Camera2CameraInfo.from(info).getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE);
             sensorUsesElapsedTime = Integer.valueOf(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME).equals(source);
             int rotation = view.getDisplay().getRotation();
@@ -178,7 +180,6 @@ final class TeachingCamera implements LifecycleOwner {
             clockOffset = Math.min(clockOffset, now - sensorMs);
             long time = Math.min(now, sensorUsesElapsedTime ? sensorMs : sensorMs + clockOffset);
             if (now - time >= VisionPanel.TRACK_TIMEOUT_MS || sensorMs <= lastModelTime) return;
-            OutputTransform transform = coordinates.getOutputTransform(frame);
             Bitmap source = frame.toBitmap();
             int rotation = frame.getImageInfo().getRotationDegrees();
             Bitmap upright = source;
@@ -227,9 +228,13 @@ final class TeachingCamera implements LifecycleOwner {
             }
             final VisionMapper.Reading sample = reading;
             final float[] landmarks = points;
+            final PreviewGeometry geometry = points == null ? null : new PreviewGeometry(
+                    new RectF(frame.getCropRect()), frame.getWidth(), frame.getHeight(), rotation, mirrorPreview);
             // CameraX limits the input queue. Also coalesce completed detections when
             // the UI is busy, so it cannot replay a backlog of older hand movements.
-            if (newestResult.getAndSet(() -> output.reading(sample, landmarks, transform, timing)) == null) {
+            if (newestResult.getAndSet(() -> {
+                if (time > rotatedAt) output.reading(sample, landmarks, geometry, timing);
+            }) == null) {
                 main.post(() -> {
                     Runnable result = newestResult.getAndSet(null);
                     if (!closed && result != null) result.run();
